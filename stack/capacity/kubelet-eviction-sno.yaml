@@ -1,0 +1,25 @@
+# Single-node clusters with a small root disk (e.g. 100 GiB demo sandboxes): the full stack's
+# images fill ~85% of the disk, which crosses the kubelet's default hard eviction threshold
+# (imagefs.available 15%): the node is tainted with disk-pressure and evicts pods.
+# This lowers the free-disk thresholds to 5% (image garbage collection still starts at 85% used).
+#
+#   oc apply -f stack/capacity/kubelet-eviction-sno.yaml
+#
+# Applying it REBOOTS the node (Machine Config rollout): on a single-node cluster the whole cluster
+# is down for ~15-20 minutes. Prefer a bigger root disk (200+ GiB) when you can.
+apiVersion: machineconfiguration.openshift.io/v1
+kind: KubeletConfig
+metadata:
+  name: disk-eviction-sno
+spec:
+  machineConfigPoolSelector:
+    matchLabels:
+      pools.operator.machineconfiguration.openshift.io/master: ""
+  kubeletConfig:
+    evictionHard:
+      memory.available: 100Mi
+      nodefs.available: 5%
+      nodefs.inodesFree: 4%
+      imagefs.available: 5%
+      imagefs.inodesFree: 4%
+    evictionPressureTransitionPeriod: 0s
