@@ -113,6 +113,14 @@ oc --token="$TOKEN" auth can-i get secrets -n ai-demo               # no
 ## If something goes wrong
 
 * **Sign-in fails:** `oc get keycloakrealmimport demo-realm -n keycloak` must be Done; then `./deploy.sh rhdh`.
+* **Sign-in popup shows `ECONNRESET` / "Client network socket disconnected before secure TLS
+  connection was established" (host `platform-sso-keycloak…`), typically after the cluster was
+  stopped and started again:** the auth backend keeps its connection to Keycloak's public route
+  from before the restart. Restart Developer Hub:
+  `oc rollout restart deployment/backstage-developer-hub -n rhdh` (plugins install again, ~5 min).
+* **New Developer Hub pod stays `Pending` (`Insufficient cpu`):** on a single-node cluster the CPU
+  requests are booked; `./deploy.sh stack` scales the OpenShift AI dashboard to 1 replica for that
+  (`oc scale deployment/rhods-dashboard -n redhat-ods-applications --replicas=1`).
 * **Topology says "No resources found":** `./deploy.sh validate` shows per component whether the
   workloads are missing (`./deploy.sh app all`) or Developer Hub cannot see them (`./deploy.sh rhdh`).
 * **A tab is missing:** `./deploy.sh rhdh-plugins <word>`, then `./deploy.sh rhdh`.

@@ -83,8 +83,10 @@ spec:
           timeoutSeconds: 15
           failureThreshold: 40
         resources:
+          # request 2, burst to the limit of 8: with the full stack on one node the CPU requests
+          # are ~90% booked and a request of 4 never gets scheduled ("Insufficient cpu")
           requests:
-            cpu: "4"
+            cpu: "2"
             memory: 12Gi
           limits:
             cpu: "8"

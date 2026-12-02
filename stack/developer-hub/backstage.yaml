@@ -48,9 +48,15 @@ spec:
   # The plugin installer extracts every OCI plugin (community plugins bring their own node_modules)
   # into this per-pod volume; the operator default of 2Gi runs out ("ENOSPC") with the 2.1 plugin
   # set of this platform (MCP, AI Catalog, OpenShift AI connector, Scorecard, Argo CD, Tekton).
+  # Recreate instead of a rolling update: every plugin change restarts Developer Hub, and on a full
+  # (or single-node) cluster the second pod of a rolling update never gets scheduled
+  # ("Insufficient cpu"), so the new plugins never go live. A minute of downtime is fine for a demo.
   deployment:
     patch:
       spec:
+        strategy:
+          type: Recreate
+          rollingUpdate: null
         template:
           spec:
             volumes:

@@ -1,0 +1,3 @@
+./deploy.sh stack
+./deploy.sh ai-gateways deploy
+export OPENAI_API_KEY=sk-... && ./deploy.sh ai-gateways openai-key

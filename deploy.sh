@@ -1023,9 +1023,12 @@ csv_ok_anywhere() {
 }
 
 # Why OLM is not installing an operator: prints nothing while things look normal
+api_reachable() { oc get --raw /readyz --request-timeout=10s >/dev/null 2>&1; }
+
 operator_problems() {  # operator_problems <namespace> <subscription>
   local ns=$1 sub=$2 n
-  n=$(oc get operatorgroups -n "$ns" --no-headers 2>/dev/null | wc -l | tr -d ' ')
+  api_reachable || return 0
+  n=$(oc get operatorgroups -n "$ns" --no-headers 2>/dev/null | wc -l | tr -d ' ' || true)
   if [[ "$n" -gt 1 ]]; then
     echo "${n} OperatorGroups in ${ns}, OLM needs exactly one: $(oc get operatorgroups -n "$ns" -o name | tr '\n' ' ')"
   fi
@@ -1033,9 +1036,27 @@ operator_problems() {  # operator_problems <namespace> <subscription>
     | grep -v '^: $' || true
   oc get subscription "$sub" -n "$ns" \
     -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}: {.message}{"\n"}{end}' 2>/dev/null \
-    | grep -E '^(ResolutionFailed|CatalogSourcesUnhealthy|InstallPlanFailed)' || true
+    | grep -E '^(ResolutionFailed|CatalogSourcesUnhealthy|InstallPlanFailed)' \
+    | { if oc get installplan -n "$ns" -o jsonpath='{.items[*].status.phase}' 2>/dev/null | grep -q Failed; then cat
+        else grep -v '^InstallPlanFailed'; fi; } \
+    | { if (( OLM_HEAL_PLANS < OLM_HEAL_MAX )); then
+          grep -vE '^InstallPlanFailed: .*(failed calling webhook|no endpoints available)|^ResolutionFailed: .*is not referenced by a subscription'
+        else cat; fi; } || true   # stale once the plan is gone; olm_heal repairs these
+  # skip copied CSVs: an operator installed for all namespaces elsewhere (e.g. rhdh-operator) has a
+  # copy in every namespace, often "Pending ... Copied", which says nothing about this operator
   oc get csv -n "$ns" -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase} {.status.reason}: {.status.message}{"\n"}{end}' 2>/dev/null \
-    | grep -E ' (Failed|Pending) ' || true
+    | grep -E ' (Failed|Pending) ' | grep -v ' Copied: ' \
+    | { if oc get installplan -n "$ns" -o jsonpath='{.items[*].status.phase}' 2>/dev/null | grep -qvE '^((Complete|Failed) ?)*$'; then
+          grep -v ' Pending RequirementsNotMet: '   # an InstallPlan is still creating CRDs etc.
+        else cat; fi; } || true
+}
+
+# OLM unpacks every bundle in a Job in openshift-marketplace: when its image can't be pulled
+# (registry.redhat.io down, signature lookups failing with HTTP 500, no pull secret), no
+# InstallPlan or CSV ever appears and the Subscription only says "UnpackingInProgress".
+bundle_pull_errors() {
+  oc get pods -n openshift-marketplace -o jsonpath='{range .items[*]}{range .status.initContainerStatuses[*]}{.state.waiting.reason}|{.image}|{.state.waiting.message}{"\n"}{end}{end}' 2>/dev/null \
+    | grep -E '^(ImagePullBackOff|ErrImagePull)\|' || true
 }
 
 # Before applying: an operator may already be installed through another Subscription in
@@ -1067,11 +1088,139 @@ drop_duplicate_operatorgroups() {
   done <<<"$OUR_OGS"
 }
 
+# OLM failures it never retries on its own; olm_heal repairs them, cluster-wide, while we wait.
+#  * A bundle unpack Job that hit its deadline (10 min, e.g. while registry.redhat.io failed)
+#    leaves its Subscription at BundleUnpackFailed. Deleting the Job and its ConfigMap (same name)
+#    makes OLM unpack the bundle again.
+#  * An InstallPlan that failed on a webhook that wasn't serving yet. Typical: OpenShift AI
+#    registers "servicemonitor-injector.opendatahub.io" before its operator pod is ready, and the
+#    shared InstallPlan in openshift-operators (Service Mesh, Connectivity Link, Pipelines, ...)
+#    creates a ServiceMonitor in that window. Deleting the InstallPlan makes OLM plan again
+#    (automatic approval).
+# At most OLM_HEAL_MAX repairs of each kind per run, so a permanent problem still surfaces.
+OLM_HEAL_MAX=${OLM_HEAL_MAX:-5}
+OLM_HEAL_UNPACKS=0
+OLM_HEAL_PLANS=0
+OLM_HEAL_LAST=-999
+OLM_HEAL_BUSY_UNTIL=0   # while olm_heal waits for, or just did, a repair: don't give up on OLM yet
+olm_heal() {
+  (( SECONDS - OLM_HEAL_LAST >= 30 )) || return 0
+  OLM_HEAL_LAST=$SECONDS
+  api_reachable || return 0
+  local jobs j plans ns ip
+  if (( OLM_HEAL_UNPACKS < OLM_HEAL_MAX )); then
+    jobs=$(oc get jobs -n openshift-marketplace \
+      -o jsonpath='{range .items[*]}{.metadata.name} {.status.conditions[?(@.type=="Failed")].status}{"\n"}{end}' 2>/dev/null \
+      | awk '$2 == "True" {print $1}' || true)
+    if [[ -n "$jobs" ]]; then
+      for j in $jobs; do
+        oc delete job "$j" configmap "$j" -n openshift-marketplace --ignore-not-found >/dev/null 2>&1 || true
+      done
+      OLM_HEAL_UNPACKS=$(( OLM_HEAL_UNPACKS + 1 )); OLM_HEAL_BUSY_UNTIL=$(( SECONDS + 180 ))
+      warn "$(wc -l <<<"$jobs" | tr -d ' ') failed operator bundle unpack(s) (BundleUnpackFailed): removed, OLM unpacks them again (${OLM_HEAL_UNPACKS}/${OLM_HEAL_MAX})"
+    fi
+  fi
+  if (( OLM_HEAL_PLANS < OLM_HEAL_MAX )); then
+    local line svc
+    plans=""
+    while read -r line; do
+      [[ -n "$line" ]] || continue
+      # retry only once the webhook serves: its Service (https://<svc>.<ns>.svc) has endpoints
+      svc=$(grep -oE 'https://[a-z0-9-]+\.[a-z0-9-]+\.svc' <<<"$line" | head -1 | sed 's|https://||; s|\.svc$||')
+      if [[ -n "$svc" ]] && [[ -z "$(oc get endpoints "${svc%%.*}" -n "${svc#*.}" -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null)" ]]; then
+        OLM_HEAL_BUSY_UNTIL=$(( SECONDS + 180 ))
+        continue
+      fi
+      # nothing to gain when every CSV of the plan already runs (e.g. only its metrics
+      # ServiceMonitor failed): OLM would not plan the installed version again
+      local csvs c missing=0
+      csvs=$(oc get installplan "$(awk '{print $2}' <<<"$line")" -n "$(awk '{print $1}' <<<"$line")" \
+        -o jsonpath='{.spec.clusterServiceVersionNames[*]}' 2>/dev/null)
+      for c in $csvs; do
+        [[ "$(oc get csv "$c" -n "$(awk '{print $1}' <<<"$line")" -o jsonpath='{.status.phase}' 2>/dev/null)" == Succeeded ]] || missing=1
+      done
+      (( missing )) || continue
+      plans+="$(awk '{print $1 "/" $2}' <<<"$line")"$'\n'
+    done < <(oc get installplan -A -o jsonpath='{range .items[?(@.status.phase=="Failed")]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.status.message}{.status.conditions[*].message}{"\n"}{end}' 2>/dev/null \
+      | grep -E 'failed calling webhook|no endpoints available' || true)
+    plans=${plans%$'\n'}
+    for ip in $plans; do
+      oc delete installplan "${ip#*/}" -n "${ip%%/*}" --ignore-not-found >/dev/null 2>&1 || true
+      warn "InstallPlan ${ip} failed on a webhook that wasn't ready yet: removed"
+    done
+    olm_reset_stuck_subscriptions
+    olm_remove_orphan_csvs
+  fi
+}
+
+# "clusterserviceversion X exists and is not referenced by a subscription" (ResolutionFailed): a CSV
+# left behind without its Subscription (e.g. after the reset above, by an earlier version of this
+# script or by hand) blocks every new Subscription for that package. Remove it; the Subscription
+# installs the operator again.
+olm_remove_orphan_csvs() {
+  local ns csv line
+  while read -r line; do
+    [[ -n "$line" ]] || continue
+    ns=${line%% *}
+    for csv in $(grep -oE 'clusterserviceversion [^ ]+ exists and is not referenced by a subscription' <<<"$line" | awk '{print $2}' | sort -u); do
+      oc delete csv "$csv" -n "$ns" --ignore-not-found >/dev/null 2>&1 || continue
+      OLM_HEAL_PLANS=$(( OLM_HEAL_PLANS + 1 )); OLM_HEAL_BUSY_UNTIL=$(( SECONDS + 240 ))
+      warn "namespace ${ns}: CSV ${csv} had no Subscription and blocked OLM: removed, its Subscription installs it again (${OLM_HEAL_PLANS}/${OLM_HEAL_MAX})"
+    done
+  done < <(oc get subscription -A -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.status.conditions[?(@.type=="ResolutionFailed")].message}{"\n"}{end}' 2>/dev/null \
+    | grep 'is not referenced by a subscription' | sort -u || true)
+}
+
+# Deleting a failed InstallPlan is not enough: its Subscriptions keep pointing to it, and OLM loops
+# on 'installplans "<plan>" not found' without ever planning again for the whole namespace (one
+# InstallPlan serves all Subscriptions of a namespace). OLM's documented way out: delete those
+# Subscriptions and their CSVs, then create the Subscriptions again. Also the CSVs of operators that
+# already run: OLM does not adopt a CSV into a new Subscription ("clusterserviceversion X exists and
+# is not referenced by a subscription"); their CRDs and CRs stay, the operator is reinstalled at the
+# same version. Dependency Subscriptions OLM made
+# itself (authorino, limitador, dns, devworkspace for Connectivity Link and Dev Spaces) come back
+# when OLM resolves again; ours come back through OLM_REAPPLY.
+OLM_REAPPLY=""   # a function that applies this repo's Subscriptions again (set by the caller)
+olm_reset_stuck_subscriptions() {
+  local ns subs s name csv plan phase n
+  # stuck = a Subscription points to an InstallPlan that no longer exists while its operator does
+  # not run. (A running operator whose old plan OLM garbage-collected is normal, not stuck.)
+  for ns in $(oc get subscription -A -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.status.installPlanRef.name}{" "}{.status.installedCSV}{"\n"}{end}' 2>/dev/null \
+      | awk 'NF >= 2' | sort -u | while read -r ns plan csv; do
+          oc get installplan "$plan" -n "$ns" >/dev/null 2>&1 && continue
+          [[ -n "$csv" && "$(oc get csv "$csv" -n "$ns" -o jsonpath='{.status.phase}' 2>/dev/null)" == Succeeded ]] && continue
+          echo "$ns"; done | sort -u || true); do
+    n=0
+    while IFS='|' read -r name csv plan; do
+      [[ -n "$name" ]] || continue
+      phase=""; [[ -n "$csv" ]] && phase=$(oc get csv "$csv" -n "$ns" -o jsonpath='{.status.phase}' 2>/dev/null)
+      # keep what OLM is still working on: a plan that exists
+      [[ -n "$plan" ]] && oc get installplan "$plan" -n "$ns" >/dev/null 2>&1 && continue
+      if [[ "$phase" == Succeeded && -z "$plan" ]]; then continue; fi   # running, no plan reference
+      [[ -n "$csv" ]] && { oc delete csv "$csv" -n "$ns" --ignore-not-found >/dev/null 2>&1 || true; }
+      oc delete subscription "$name" -n "$ns" --ignore-not-found >/dev/null 2>&1 || true
+      n=$(( n + 1 ))
+    done < <(oc get subscription -n "$ns" -o jsonpath='{range .items[*]}{.metadata.name}|{.status.installedCSV}|{.status.installPlanRef.name}{"\n"}{end}' 2>/dev/null)
+    (( n > 0 )) || continue
+    OLM_HEAL_PLANS=$(( OLM_HEAL_PLANS + 1 )); OLM_HEAL_BUSY_UNTIL=$(( SECONDS + 240 ))
+    warn "namespace ${ns}: OLM stuck on a removed InstallPlan: recreated ${n} Subscription(s) (${OLM_HEAL_PLANS}/${OLM_HEAL_MAX})"
+    if [[ -n "$OLM_REAPPLY" ]]; then "$OLM_REAPPLY" >/dev/null 2>&1 || warn "re-applying the Subscriptions failed: rerun the script"; fi
+  done
+}
+
 # wait_operator <ns> <csv-prefix> <label> <subscription>: returns 1 early when OLM reports a problem
 wait_operator() {
-  local ns=$1 prefix=$2 label=$3 sub=$4 start=$SECONDS last=$SECONDS problems
+  local ns=$1 prefix=$2 label=$3 sub=$4 start=$SECONDS last=$SECONDS problems unreach_said=0 unreach=0
   until csv_ok_anywhere "$prefix"; do
-    if (( SECONDS - start >= 120 )); then
+    if ! api_reachable; then   # e.g. a node reboot: don't count this against the operator
+      unreach=$(( unreach + 10 ))
+      (( unreach < 1800 )) || { warn "${label}: cluster API not reachable for 30 min, giving up"; return 1; }
+      start=$(( start + 10 )); last=$(( last + 10 ))
+      (( SECONDS - ${unreach_said:-0} >= 60 )) && { info "... cluster API not reachable, waiting (${label})"; unreach_said=$SECONDS; }
+      sleep 10; continue
+    fi
+    olm_heal
+    if (( SECONDS - start >= 120 && SECONDS >= OLM_HEAL_BUSY_UNTIL )); then
       problems=$(operator_problems "$ns" "$sub")
       if [[ -n "$problems" ]]; then
         warn "${label}: OLM reports a problem, not waiting any longer:"
@@ -1086,6 +1235,12 @@ wait_operator() {
     fi
     if (( SECONDS - last >= 60 )); then
       info "... still waiting for: ${label} ($(( (SECONDS - start) / 60 ))/20 min)"
+      local pulls; pulls=$(bundle_pull_errors)
+      if [[ -n "$pulls" ]]; then
+        info "    $(wc -l <<<"$pulls" | tr -d ' ') operator bundle image(s) can't be pulled, e.g.: $(head -1 <<<"$pulls" | cut -d'|' -f2 | sed 's/@sha256.*//')"
+        info "    $(head -1 <<<"$pulls" | cut -d'|' -f3 | grep -oE 'reading signature[^;]*|unauthorized[^;]*|manifest unknown[^;]*' | head -1 | cut -c1-200)"
+        info "    (registry.redhat.io problem? OLM retries; oc get pods -n openshift-marketplace)"
+      fi
       last=$SECONDS
     fi
     sleep 10
@@ -1098,6 +1253,28 @@ rollouts_ready() { [[ "$(oc get pods -n argo-rollouts --no-headers 2>/dev/null |
 
 stack_issue() { STACK_ISSUES="${STACK_ISSUES} $1"; warn "$1 not ready yet, continuing"; }
 
+# The full stack pulls ~80 GiB of container images (vLLM CPU, GitLab, Dev Spaces, RHDH, OpenShift AI,
+# operator catalogs, ...). On a single-node cluster with a 100 GiB root disk that crosses the
+# kubelet's 15% free-disk eviction threshold: the node gets the disk-pressure taint, new pods are
+# not scheduled and running pods are evicted. Warn before installing anything.
+STACK_MIN_DISK_GIB=${STACK_MIN_DISK_GIB:-200}
+stack_capacity_check() {
+  local nodes node cap small=""
+  nodes=$(oc get nodes -l node-role.kubernetes.io/worker -o name 2>/dev/null)
+  for node in $nodes; do
+    cap=$(oc get --raw "/api/v1/nodes/${node#node/}/proxy/stats/summary" 2>/dev/null | tr -d '\n ' \
+      | grep -oE '"fs":\{[^}]*\}' | head -1 | grep -oE '"capacityBytes":[0-9]+' | cut -d: -f2)
+    [[ -n "$cap" ]] || continue
+    (( cap / 1073741824 < STACK_MIN_DISK_GIB )) && small+=" ${node#node/}($(( cap / 1073741824 )) GiB)"
+  done
+  if [[ "$(wc -l <<<"$nodes" | tr -d ' ')" == 1 && -n "$small" ]]; then
+    warn "single worker node with a small root disk:${small}. The full stack needs about ${STACK_MIN_DISK_GIB} GiB of"
+    info "     disk on one node (images alone ~80 GiB); below that the node gets disk pressure and evicts pods."
+    info "     Grow the root volume first (cloud console), or use a cluster with more / bigger nodes. Or lower"
+    info "     the eviction thresholds (reboots the node, ~20 min): oc apply -f stack/capacity/kubelet-eviction-sno.yaml"
+  fi
+}
+
 stack_preflight() {
   step "Preflight: OpenShift platform stack"
   need oc
@@ -1106,6 +1283,7 @@ stack_preflight() {
   local ocp; ocp=$(oc get clusterversion version -o jsonpath='{.status.desired.version}' 2>/dev/null || true)
   if [[ "$ocp" == 4.22.* ]]; then ok "OpenShift ${ocp}"
   else warn "OpenShift ${ocp:-unknown}: this stack is written and pinned for 4.22 (OpenShift AI 3.4 supports 4.19.9+ to 4.22)"; fi
+  stack_capacity_check
   local current; current=$(rhoai_installed_version)
   if [[ -n "$current" && "$(cut -d. -f1,2 <<<"$current")" != "3.4" ]]; then
     die "OpenShift AI ${current} is installed, the stack pins 3.4. Run './deploy.sh switch-rhoai --to 3.4 --no-deploy' first"
@@ -1116,12 +1294,18 @@ stack_preflight() {
   WITH_OBSERVABILITY=true   # the tracing layer needs the Tempo + OpenTelemetry operators
 }
 
-install_stack_operators() {
-  step "Operators (all subscriptions at once, then wait)"
+apply_stack_subscriptions() {
   apply_k "${ROOT_DIR}/stack/operators" maas-stack
   apply_k "${ROOT_DIR}/observability/operators" maas-stack
   drop_duplicate_subscriptions
   drop_duplicate_operatorgroups
+}
+
+install_stack_operators() {
+  step "Operators (all subscriptions at once, then wait)"
+  apply_stack_subscriptions
+  OLM_REAPPLY=apply_stack_subscriptions   # olm_heal: recreate Subscriptions it had to remove
+  olm_heal
   local ns prefix label sub
   while IFS='|' read -r ns prefix label sub; do
     if [[ "$prefix" == "rhods-operator" || "$prefix" == "rhcl-operator" ]]; then
@@ -1187,7 +1371,21 @@ apply_layer() {
 deployment_ready() { oc rollout status "deployment/$2" -n "$1" --timeout=10s; }
 cr_ready() { oc wait "$2" -n "$1" --for=condition=Ready --timeout=10s; }
 
+# Single-node clusters: CPU *requests* run out long before CPU does. The OpenShift AI dashboard runs
+# 2 replicas of 3.1 CPU each, the second adds no availability on one node; with it, later pods
+# (e.g. Developer Hub after a plugin change) stay Pending with "Insufficient cpu". The operator does
+# not reconcile the replica count, so scaling it down sticks.
+single_node_tuning() {
+  [[ "$(oc get nodes --no-headers 2>/dev/null | wc -l | tr -d ' ')" == 1 ]] || return 0
+  wait_until 600 "OpenShift AI dashboard deployment" oc get deployment rhods-dashboard -n "$RHOAI_APPS_NS" || return 0
+  if [[ "$(oc get deployment rhods-dashboard -n "$RHOAI_APPS_NS" -o jsonpath='{.spec.replicas}')" != 1 ]]; then
+    oc scale deployment/rhods-dashboard -n "$RHOAI_APPS_NS" --replicas=1 >/dev/null \
+      && ok "single node: OpenShift AI dashboard scaled to 1 replica (frees 3 CPU of requests)"
+  fi
+}
+
 wait_stack_services() {
+  single_node_tuning
   step "Waiting for the stack services"
   wait_until 600 "Tempo ready" cr_ready tracing-system tempomonolithic/platform || stack_issue tempo
   wait_until 300 "OpenTelemetry collector ready" deployment_ready tracing-system otel-collector || stack_issue otel-collector
@@ -2073,6 +2271,9 @@ deploy_oc() {
 
   wait_models
   wait_modelrefs
+  # the playground key is minted for subscription small-models-free (governance, applied above):
+  # on a blank cluster the first attempt in playground_instance runs before it exists
+  [[ "$RHOAI_VERSION" == "3.4" ]] && playground_maas_keys
   done_banner
   if [[ -n "$FAILED_MODELS" ]]; then
     [[ "$STACK" == true ]] || die "not serving:${FAILED_MODELS} (details above). Fix, then re-run: ./deploy.sh wait"
