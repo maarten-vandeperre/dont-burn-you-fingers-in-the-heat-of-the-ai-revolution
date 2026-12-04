@@ -1,0 +1,28 @@
+# Lean DataScienceCluster for OpenShift AI 3.6: what MaaS (aigateway), the Gen AI studio playground
+# (ogx), MLflow and the dashboard need. Created only when no default-dsc exists yet.
+apiVersion: datasciencecluster.opendatahub.io/v2
+kind: DataScienceCluster
+metadata:
+  name: default-dsc
+spec:
+  components:
+    dashboard:
+      managementState: Managed
+    workbenches:
+      managementState: Managed
+      workbenchNamespace: rhods-notebooks
+    kserve:
+      managementState: Managed
+      rawDeploymentServiceConfig: Headed
+    aigateway:
+      managementState: Managed
+      modelsAsAService:
+        managementState: Managed
+    ogx:
+      managementState: Managed
+    # TrustyAI: Gen AI studio looks up NeMo Guardrails (trustyai.opendatahub.io) on every playground
+    # chat; without the API every chat fails with HTTP 500 ("failed to discover NemoGuardrails")
+    trustyai:
+      managementState: Managed
+    mlflowoperator:
+      managementState: Managed

@@ -176,6 +176,17 @@ build() {
     if wait "${pids[$i]}"; then ok "$s"; else failed+=" $s"; warn "$s failed: oc logs -f bc/$s -n $NS (local log /tmp/ai-demo-build-${s}.log)"; fi
     i=$((i + 1))
   done
+  # Seven parallel Gradle/npm builds fill a small node's disk for a few minutes: on a single-node
+  # cluster with a 100 GiB disk the kubelet then evicts build pods (BuildPodEvicted, "low on
+  # resource: ephemeral-storage"). Retry what failed one at a time, which keeps the peak low.
+  if [[ -n "$failed" ]]; then
+    local retry=$failed; failed=""
+    info "retrying the failed builds one at a time:${retry}"
+    for s in $retry; do
+      if oc start-build "$s" -n "$NS" --from-dir="$stage" --wait >"/tmp/ai-demo-build-${s}.log" 2>&1; then ok "$s (retry)"
+      else failed+=" $s"; warn "$s failed again: oc logs -f bc/$s -n $NS (local log /tmp/ai-demo-build-${s}.log)"; fi
+    done
+  fi
   rm -rf "$stage"
   if [[ -n "$failed" ]]; then
     # show the cause right away: the end of the first failed build's log

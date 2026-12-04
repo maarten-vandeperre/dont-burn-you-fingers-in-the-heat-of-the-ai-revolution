@@ -1,5 +1,5 @@
 # OpenShift AI operator. __CHANNEL__ is filled in by "./deploy.sh switch-rhoai --to <version>":
-#   stable-3.4 -> stays on the latest 3.4.z   |   stable-3.x -> latest 3.x (3.5 today)
+#   stable-3.4 -> stays on the latest 3.4.z   |   stable-3.5 -> 3.5.z | beta -> 3.6 early access (until stable-3.6 exists)
 apiVersion: v1
 kind: Namespace
 metadata:

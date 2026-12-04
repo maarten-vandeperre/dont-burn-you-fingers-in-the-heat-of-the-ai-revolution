@@ -1,12 +1,20 @@
-# Single-node clusters with a small root disk (e.g. 100 GiB demo sandboxes): the full stack's
-# images fill ~85% of the disk, which crosses the kubelet's default hard eviction threshold
-# (imagefs.available 15%): the node is tainted with disk-pressure and evicts pods.
-# This lowers the free-disk thresholds to 5% (image garbage collection still starts at 85% used).
+# Single-node clusters (e.g. demo sandboxes: one m6a.8xlarge, 100 GiB root disk). ./deploy.sh stack
+# applies this automatically on a single-node cluster (STACK_SNO_TUNING=false skips it):
+#  * Disk: the full stack's images fill ~85% of a 100 GiB disk, which crosses the kubelet's default
+#    hard eviction threshold (imagefs.available 15%): the node gets the disk-pressure taint and
+#    evicts pods. The free-disk thresholds go to 5% (image garbage collection still starts at 85%).
+#  * Images: the kubelet removes unused images only above 85% disk use (default), which leaves a
+#    10% margin before eviction: a demo pulling a few GB at once (NeMo Guardrails alone is 6 GB)
+#    or seven parallel image builds crosses it. Image GC from 70% down to 60% keeps ~25 GB free
+#    (unused images: older OpenShift AI versions after a switch, build base images, ...).
+#  * Pods: the stack runs ~260 pods (OpenShift AI 3.6 alone ~50) and the demo apps add more; the
+#    default limit of 250 pods per node leaves pods Pending with "Too many pods". 500 is the
+#    supported maximum.
 #
 #   oc apply -f stack/capacity/kubelet-eviction-sno.yaml
 #
-# Applying it REBOOTS the node (Machine Config rollout): on a single-node cluster the whole cluster
-# is down for ~15-20 minutes. Prefer a bigger root disk (200+ GiB) when you can.
+# Applying (or changing) it REBOOTS the node (Machine Config rollout): on a single-node cluster
+# the whole cluster is down for ~15-25 minutes.
 apiVersion: machineconfiguration.openshift.io/v1
 kind: KubeletConfig
 metadata:
@@ -16,6 +24,9 @@ spec:
     matchLabels:
       pools.operator.machineconfiguration.openshift.io/master: ""
   kubeletConfig:
+    maxPods: 500
+    imageGCHighThresholdPercent: 70
+    imageGCLowThresholdPercent: 60
     evictionHard:
       memory.available: 100Mi
       nodefs.available: 5%

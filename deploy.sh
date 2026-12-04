@@ -5,7 +5,7 @@
 #   - Qwen/Qwen3-0.6B
 #
 # Commands
-#   stack       Fresh OpenShift 4.22 cluster, everything with oc: OpenShift AI 3.4 + MLflow +
+#   stack       Fresh OpenShift 4.22 cluster, everything with oc: OpenShift AI 3.4/3.6 + MLflow +
 #               Gen AI playground + MaaS (Gemma, Qwen) + tracing, Kafka + Debezium, Service Mesh
 #               + Kiali, Developer Hub (with the Lightspeed flavour + MCP plugins), Argo CD +
 #               Argo Rollouts, Tekton Pipelines
@@ -53,14 +53,15 @@
 #   observability  Add only the dashboards/telemetry to an existing MaaS install
 #   playground  Enable the Gen AI playground backend (opt-in on 3.5, see README)
 #   hf-check    Check that the Hugging Face token can download Gemma, and how to fix it if not
-#   switch-rhoai --to 3.4|3.5   Reinstall OpenShift AI on another minor version, then redeploy
+#   switch-rhoai --to 3.4|3.5|3.6   Reinstall OpenShift AI on another minor version, then redeploy
 #               (DESTRUCTIVE: OLM cannot downgrade, so OpenShift AI is uninstalled first)
 #   status      Show the state of all MaaS resources
 #   render      Print the rendered manifests (no cluster changes)
 #   destroy     Remove models, governance, gateway and PoC database
 #
 # Options
-#   --rhoai-version 3.4|3.5   Default: auto-detected from the installed operator
+#   --rhoai-version 3.4|3.5|3.6   Default: auto-detected from the installed operator
+#                             (stack: the installed version, 3.4 on a cluster without OpenShift AI)
 #   --accelerator cpu|gpu     Default: cpu (vLLM CPU). gpu = vLLM CUDA, 1 NVIDIA GPU per model
 #   --with-operators          Also install Connectivity Link, LWS and cert-manager operators
 #   --postgres-url URL        Use an external PostgreSQL instead of the PoC one in maas-db
@@ -71,7 +72,7 @@
 #   --model-timeout MIN       Max minutes to wait per model before diagnosing (default 30)
 #   --window DURATION         (usage) Time window, Prometheus syntax. Default: 24h
 #   --disable-maas            (destroy) Also set MaaS to Removed in the DataScienceCluster
-#   --to 3.4|3.5              (switch-rhoai) Target OpenShift AI version
+#   --to 3.4|3.5|3.6          (switch-rhoai) Target OpenShift AI version
 #   --yes                     (switch-rhoai) Do not ask for confirmation
 #   --no-deploy               (switch-rhoai) Only reinstall OpenShift AI, do not redeploy MaaS
 #   --vllm-tracing            Add --otlp-traces-endpoint to vLLM (only for images with OpenTelemetry)
@@ -166,6 +167,19 @@ ns_ensure() {
 
 crd_exists() { oc get crd "$1" >/dev/null 2>&1; }
 
+rhoai_supported() { [[ "$1" == 3.4 || "$1" == 3.5 || "$1" == 3.6 ]]; }
+# OLM channel per OpenShift AI minor. 3.6 ships as early access in "beta" until stable-3.6 exists.
+rhoai_channel() {
+  case "$1" in
+    3.4) echo stable-3.4 ;;
+    3.5) echo stable-3.5 ;;
+    *) if oc get packagemanifest rhods-operator -n openshift-marketplace \
+            -o jsonpath='{range .status.channels[*]}{.name}{"\n"}{end}' 2>/dev/null | grep -qx "stable-$1"; then
+         echo "stable-$1"
+       else echo beta; fi ;;
+  esac
+}
+
 # the stack adds OpenTelemetry tracing to the model servers
 # vLLM tracing is opt-in (--vllm-tracing): the Red Hat vLLM CPU image ships without the
 # OpenTelemetry Python packages and refuses to start with --otlp-traces-endpoint.
@@ -197,11 +211,14 @@ preflight() {
   ok "OpenShift AI ${version} installed"
 
   if [[ -z "$RHOAI_VERSION" ]]; then
-    if printf '%s\n3.5\n' "$version" | sort -V | head -1 | grep -qx '3.5'; then RHOAI_VERSION="3.5"
-    elif [[ "$version" == "3.4" ]]; then RHOAI_VERSION="3.4"
-    else die "OpenShift AI ${version} is not supported: these manifests need 3.4+ (subscription based MaaS)"; fi
+    case "$version" in
+      3.4|3.5|3.6) RHOAI_VERSION="$version" ;;
+      *) if [[ "$(printf '%s\n3.6\n' "$version" | sort -V | head -1)" == 3.6 ]]; then
+           RHOAI_VERSION="3.6"; warn "OpenShift AI ${version} is newer than this repo knows, using the 3.6 manifests"
+         else die "OpenShift AI ${version} is not supported: these manifests need 3.4+ (subscription based MaaS)"; fi ;;
+    esac
   fi
-  [[ "$RHOAI_VERSION" == "3.4" || "$RHOAI_VERSION" == "3.5" ]] || die "--rhoai-version must be 3.4 or 3.5"
+  rhoai_supported "$RHOAI_VERSION" || die "--rhoai-version must be 3.4, 3.5 or 3.6"
   info "using platform overlay rhoai-${RHOAI_VERSION}, accelerator ${ACCELERATOR}"
 
   oc get datasciencecluster default-dsc >/dev/null 2>&1 || die "DataScienceCluster 'default-dsc' not found"
@@ -336,9 +353,17 @@ bootstrap() {
   oc create secret generic maas-db-config -n "$RHOAI_APPS_NS" --from-literal=DB_CONNECTION_URL="$db_url" \
     --dry-run=client -o yaml | oc apply -f - >/dev/null
   ok "secret ${RHOAI_APPS_NS}/maas-db-config"
+  # 3.5+: the MaaS tenant (and maas-api) read it from redhat-ai-gateway-infra; 3.6 does not even
+  # create maas-api until it exists there ("database Secret 'maas-db-config' not found")
+  if [[ "$RHOAI_VERSION" != "3.4" ]]; then
+    ns_ensure "$GATEWAY_INFRA_NS_35"
+    oc create secret generic maas-db-config -n "$GATEWAY_INFRA_NS_35" --from-literal=DB_CONNECTION_URL="$db_url" \
+      --dry-run=client -o yaml | oc apply -f - >/dev/null
+    ok "secret ${GATEWAY_INFRA_NS_35}/maas-db-config"
+  fi
 
   # S3 credentials for the Loki usage-log store (RHOAI 3.5+ usage dashboards)
-  if [[ "$WITH_OBSERVABILITY" == true && "$RHOAI_VERSION" == "3.5" ]]; then
+  if [[ "$WITH_OBSERVABILITY" == true && "$RHOAI_VERSION" != "3.4" ]]; then
     ns_ensure "$MONITORING_NS"
     if ! oc get secret minio-secret -n "$MONITORING_NS" >/dev/null 2>&1; then
       oc create secret generic minio-secret -n "$MONITORING_NS" \
@@ -529,13 +554,56 @@ playground_instance() {
   apply_k "${ROOT_DIR}/platform/60-playground" >/dev/null && ok "playground lsd-genai-playground applied (Gen AI studio > Playground, project ${PLAYGROUND_NS})"
 }
 
+# 3.5+: the same ready-made playground in ai-tenants, created exactly as Gen AI studio's
+# "Create playground" button does it: POST /gen-ai/api/v1/lsd/install of the dashboard's gen-ai BFF
+# with both MaaS models (it creates the OGXServer and its config; the BFF still calls it "lsd").
+# Needs the models registered in MaaS (wait_modelrefs) and ogx: Managed.
+playground_ogx_instance() {
+  [[ "$RHOAI_VERSION" != "3.4" && "$(ogx_state)" == "Managed" ]] || return 0
+  step "Gen AI playground: ready-made playground in ${PLAYGROUND_NS} (both MaaS models)"
+  ns_ensure "$PLAYGROUND_NS"
+  oc label namespace "$PLAYGROUND_NS" opendatahub.io/dashboard=true --overwrite >/dev/null
+  local dash api auth status ids body resp id
+  dash=$(oc get consolelink rhodslink -o jsonpath='{.spec.href}' 2>/dev/null || true)
+  [[ -n "$dash" ]] || { warn "OpenShift AI dashboard URL not found (consolelink rhodslink), no playground"; return 0; }
+  api="${dash%/}/gen-ai/api/v1"; auth="Authorization: Bearer $(oc whoami -t)"
+  status=$(curl -sk --max-time 30 -H "$auth" "${api}/lsd/status?namespace=${PLAYGROUND_NS}" || true)
+  if ! grep -qE '"data":[[:space:]]*null' <<<"$status"; then
+    ok "playground already present in ${PLAYGROUND_NS}"
+  else
+    # leftovers of the 3.4 playground (platform/60-playground) block the install: Gen AI studio
+    # creates its own ConfigMap with the same name ("llama-stack-config already exists")
+    oc delete configmap llama-stack-config -n "$PLAYGROUND_NS" --ignore-not-found >/dev/null 2>&1 || true
+    oc delete secret lsd-maas-api-keys -n "$PLAYGROUND_NS" --ignore-not-found >/dev/null 2>&1 || true
+    ids=$(curl -sk --max-time 30 -H "$auth" "${api}/maas/models?namespace=${PLAYGROUND_NS}" \
+          | grep -oE '"id":[[:space:]]*"[^"]+"' | cut -d'"' -f4 | grep -E '/(gemma-3-270m-it|qwen3-0-6b)$' || true)
+    [[ -n "$ids" ]] || { warn "MaaS models not visible to Gen AI studio yet: ./deploy.sh playground later"; return 0; }
+    body='{"models":['
+    for id in $ids; do body+="{\"model_name\":\"${id}\",\"model_source_type\":\"maas\",\"max_tokens\":4096},"; done
+    body="${body%,}]}"
+    resp=$(curl -sk --max-time 120 -X POST -H "$auth" -H "Content-Type: application/json" -d "$body" \
+             "${api}/lsd/install?namespace=${PLAYGROUND_NS}" || true)
+    if grep -q '"name"' <<<"$resp"; then
+      ok "playground created via Gen AI studio ($(wc -w <<<"$ids" | tr -d ' ') MaaS models)"
+    else
+      warn "Gen AI studio did not create the playground: $(head -c 300 <<<"$resp")"; return 0
+    fi
+  fi
+  wait_until 900 "playground running in ${PLAYGROUND_NS}" bash -c \
+    "oc get pods -n ${PLAYGROUND_NS} --no-headers 2>/dev/null | grep -v -E 'Completed|Error' | awk '{split(\$2,a,\"/\"); if (a[1]!=a[2] || \$3!=\"Running\") bad=1; n++} END {exit !(n>0 && !bad)}'" \
+    || warn "playground pods not ready yet: oc get pods -n ${PLAYGROUND_NS}"
+}
+
 # The Gen AI playground needs the OGX (3.5) / Llama Stack (3.4) CRDs. The dashboard caches
 # API discovery at startup, so if it started before those CRDs existed it shows
 # "no matches for ogx.io/v1beta1" until it is restarted.
-playground_group() { [[ "$RHOAI_VERSION" == "3.5" ]] && echo "ogx.io" || echo "llamastack.io"; }
+playground_group() { [[ "$RHOAI_VERSION" != "3.4" ]] && echo "ogx.io" || echo "llamastack.io"; }
+# CRD lists are fetched in pages (CRD_LIST): ~370 CRDs with full schemas in one response take over a
+# minute and the API connection breaks off ("stream error ... INTERNAL_ERROR"); pages take seconds.
+CRD_LIST=(oc get crd --chunk-size=20)
 playground_crd_time() {
   local g; g=$(playground_group)
-  oc get crd -o jsonpath="{range .items[?(@.spec.group==\"${g}\")]}{.metadata.creationTimestamp}{\"\\n\"}{end}" 2>/dev/null | sort | tail -1
+  { "${CRD_LIST[@]}" -o jsonpath="{range .items[?(@.spec.group==\"${g}\")]}{.metadata.creationTimestamp}{\"\\n\"}{end}" 2>/dev/null || true; } | sort | tail -1
 }
 playground_crds_exist() { [[ -n "$(playground_crd_time)" ]]; }
 
@@ -554,7 +622,7 @@ set_ogx() {
 # Self-heal at the start of every run: an earlier run (or a manual edit) may have left
 # "ogx: Managed" on a 3.5.x build without the OGX module CRD, which pins the DSC at Ready=False.
 heal_known_ogx_issue() {
-  [[ "$RHOAI_VERSION" == "3.5" && "$(ogx_state)" == "Managed" ]] || return 0
+  [[ "$RHOAI_VERSION" != "3.4" && "$(ogx_state)" == "Managed" ]] || return 0
   if grep -q 'no matches for kind "OGX"' <<<"$(playground_conditions)"; then
     set_ogx Removed
     warn "known RHOAI 3.5.x OGX issue found: set ogx back to Removed so default-dsc can become Ready"
@@ -564,7 +632,7 @@ heal_known_ogx_issue() {
 
 # Explicit opt-in on 3.5 (./deploy.sh playground); always part of the deploy on 3.4.
 enable_playground() {
-  if [[ "$RHOAI_VERSION" == "3.5" && "$(ogx_state)" != "Managed" ]]; then
+  if [[ "$RHOAI_VERSION" != "3.4" && "$(ogx_state)" != "Managed" ]]; then
     set_ogx Managed
     ok "ogx set to Managed in default-dsc"
   fi
@@ -574,7 +642,7 @@ enable_playground() {
 
 playground_glue() {
   step "Gen AI playground"
-  if [[ "$RHOAI_VERSION" == "3.5" && "$(ogx_state)" != "Managed" && "${PLAYGROUND_REQUESTED:-false}" != true ]]; then
+  if [[ "$RHOAI_VERSION" != "3.4" && "$(ogx_state)" != "Managed" && "${PLAYGROUND_REQUESTED:-false}" != true ]]; then
     info "skipped on 3.5 by default (known OGX module issue on some 3.5.x builds)"
     info "try it with: ./deploy.sh playground  (rolls back automatically if the issue is present)"
     return 0
@@ -741,24 +809,24 @@ csv_succeeded() {  # csv_succeeded <namespace> <csv-name-prefix>
 
 install_observability_operators() {
   apply_k "${ROOT_DIR}/observability/operators"
-  [[ "$RHOAI_VERSION" == "3.5" ]] && apply_k "${ROOT_DIR}/observability/operators-loki"
+  [[ "$RHOAI_VERSION" != "3.4" ]] && apply_k "${ROOT_DIR}/observability/operators-loki"
   wait_until 600 "Cluster Observability operator ready" csv_ok_anywhere cluster-observability-operator || true
   wait_until 600 "Tempo operator ready" csv_ok_anywhere tempo-operator || true
   wait_until 600 "OpenTelemetry operator ready" csv_ok_anywhere opentelemetry-operator || true
-  if [[ "$RHOAI_VERSION" == "3.5" ]]; then
+  if [[ "$RHOAI_VERSION" != "3.4" ]]; then
     wait_until 600 "Loki operator ready" csv_succeeded openshift-operators-redhat loki-operator || true
   fi
 }
 
 tenant_patch() {  # merge patch on the operator owned MaaS tenant config
-  if [[ "$RHOAI_VERSION" == "3.5" ]]; then
+  if [[ "$RHOAI_VERSION" != "3.4" ]]; then
     oc patch maastenantconfigs.maas.opendatahub.io default-tenant -n "$MAAS_POLICY_NS" --type=merge -p "$1" >/dev/null
   else
     oc patch tenants.maas.opendatahub.io default-tenant -n "$MAAS_POLICY_NS" --type=merge -p "$1" >/dev/null
   fi
 }
 tenant_exists() {
-  if [[ "$RHOAI_VERSION" == "3.5" ]]; then oc get maastenantconfigs.maas.opendatahub.io default-tenant -n "$MAAS_POLICY_NS"
+  if [[ "$RHOAI_VERSION" != "3.4" ]]; then oc get maastenantconfigs.maas.opendatahub.io default-tenant -n "$MAAS_POLICY_NS"
   else oc get tenants.maas.opendatahub.io default-tenant -n "$MAAS_POLICY_NS"; fi
 }
 telemetry_ready() {
@@ -819,7 +887,7 @@ observability_glue() {
   ok "gateway telemetry enabled (per model + subscription$([[ "$capture" == true ]] && echo " + user"))"
   wait_until 180 "TelemetryPolicy created by the MaaS controller" telemetry_ready || true
 
-  if [[ "$RHOAI_VERSION" == "3.5" ]]; then
+  if [[ "$RHOAI_VERSION" != "3.4" ]]; then
     info "LokiStack starts ~8 components with PVCs, this usually takes 3-8 min"
     wait_until 600 "LokiStack ready" lokistack_ready || { diagnose_lokistack; warn "usage logging NOT enabled yet, continuing"; return 0; }
     oc patch configs.maas.opendatahub.io default --type=merge -p '{"spec":{"usageLogging":true}}' >/dev/null \
@@ -828,11 +896,11 @@ observability_glue() {
 }
 
 deploy_observability_oc() {
-  step "Observability 1/3: operators (COO, Tempo, OpenTelemetry$([[ "$RHOAI_VERSION" == "3.5" ]] && echo ", Loki"))"
+  step "Observability 1/3: operators (COO, Tempo, OpenTelemetry$([[ "$RHOAI_VERSION" != "3.4" ]] && echo ", Loki"))"
   install_observability_operators
   step "Observability 2/3: RHOAI monitoring stack"
   apply_k "${ROOT_DIR}/observability/monitoring"
-  if [[ "$RHOAI_VERSION" == "3.5" ]]; then
+  if [[ "$RHOAI_VERSION" != "3.4" ]]; then
     step "Observability 3/3: usage-log store (MinIO + LokiStack)"
     wait_until 300 "LokiStack CRD installed" crd_exists lokistacks.loki.grafana.com || true
     apply_k "${ROOT_DIR}/observability/usage-logs"
@@ -850,9 +918,12 @@ rhoai_installed_version() {
 ns_gone() { ! oc get namespace "$1" >/dev/null 2>&1; }
 rhoai_crds() {
   { oc get crd -l operators.coreos.com/rhods-operator.redhat-ods-operator -o name 2>/dev/null || true
-    oc get crd -o name 2>/dev/null | grep -E "$RHOAI_CRD_REGEX" || true; } | sort -u
+    "${CRD_LIST[@]}" -o name 2>/dev/null | grep -E "$RHOAI_CRD_REGEX" || true; } | sort -u
 }
 rhoai_crds_gone() { [[ -z "$(rhoai_crds)" ]]; }
+dsc_gone() { ! oc get datasciencecluster default-dsc >/dev/null 2>&1; }
+# An earlier switch that was interrupted after removing the operator leaves CRDs / namespaces behind
+rhoai_leftovers() { [[ -z "$(rhoai_installed_version)" ]] && { ! ns_gone "$RHOAI_APPS_NS" || [[ -n "$(rhoai_crds)" ]]; }; }
 dsc_ready() { [[ "$(oc get datasciencecluster default-dsc -o jsonpath='{.status.phase}' 2>/dev/null)" == "Ready" ]]; }
 
 confirm() {
@@ -884,14 +955,24 @@ uninstall_rhoai() {
   # our own resources first, while the controllers still run their finalizers
   oc delete -k "${ROOT_DIR}/governance" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   oc delete namespace "$MODELS_NS" "$DB_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  # the ready-made playground (3.4: platform/60-playground; 3.5+: created by Gen AI studio): its CR
+  # goes with the CRDs, its ConfigMap / key Secret would block the next version's playground
+  oc delete configmap llama-stack-config -n "$PLAYGROUND_NS" --ignore-not-found >/dev/null 2>&1 || true
+  oc delete secret lsd-maas-api-keys -n "$PLAYGROUND_NS" --ignore-not-found >/dev/null 2>&1 || true
   # created by the MaaS controller, recreated when telemetry is enabled again
   oc delete telemetrypolicies.extensions.kuadrant.io --all -n openshift-ingress --ignore-not-found >/dev/null 2>&1 || true
 
   # Documented CLI uninstall: the operator removes its components and namespaces itself
-  oc create configmap delete-self-managed-odh -n redhat-ods-operator --dry-run=client -o yaml | oc apply -f - >/dev/null
-  oc label configmap delete-self-managed-odh -n redhat-ods-operator api.openshift.com/addon-managed-odh-delete=true --overwrite >/dev/null
-  wait_until 1200 "OpenShift AI components removed (redhat-ods-applications gone)" ns_gone "$RHOAI_APPS_NS" \
-    || warn "redhat-ods-applications still terminating, continuing"
+  # (only while the operator still runs: resuming an interrupted uninstall skips to the cleanup)
+  if [[ -n "$(rhoai_installed_version)" ]]; then
+    oc create configmap delete-self-managed-odh -n redhat-ods-operator --dry-run=client -o yaml | oc apply -f - >/dev/null
+    oc label configmap delete-self-managed-odh -n redhat-ods-operator api.openshift.com/addon-managed-odh-delete=true --overwrite >/dev/null
+    # The operator deletes the DataScienceCluster and most components, but (3.4.6) leaves
+    # redhat-ods-applications Active with maas-api, maas-controller and mlflow still running:
+    # wait for the DSC only, the namespace is deleted below once the operator and CRDs are gone.
+    wait_until 900 "OpenShift AI components removed (DataScienceCluster gone)" dsc_gone \
+      || warn "default-dsc still present, continuing (removed with its CRD below)"
+  fi
 
   local csv
   csv=$(oc get subscription rhods-operator -n redhat-ods-operator -o jsonpath='{.status.installedCSV}' 2>/dev/null || true)
@@ -918,10 +999,11 @@ uninstall_rhoai() {
   fi
 
   local ns
-  for ns in redhat-ods-operator redhat-ods-monitoring redhat-ai-gateway-infra models-as-a-service rhods-notebooks; do
+  local all_ns="$RHOAI_APPS_NS redhat-ods-operator redhat-ods-monitoring redhat-ai-gateway-infra models-as-a-service rhoai-model-registries"
+  for ns in $all_ns rhods-notebooks; do
     oc delete namespace "$ns" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   done
-  for ns in redhat-ods-operator redhat-ods-monitoring redhat-ai-gateway-infra models-as-a-service; do
+  for ns in $all_ns; do
     wait_until 600 "namespace ${ns} removed" ns_gone "$ns" || warn "${ns} still terminating"
   done
 }
@@ -949,7 +1031,7 @@ install_rhoai() {  # install_rhoai <channel> [nowait]
 
 switch_rhoai() {
   need oc
-  [[ "$SWITCH_TO" == "3.4" || "$SWITCH_TO" == "3.5" ]] || die "use: ./deploy.sh switch-rhoai --to 3.4|3.5"
+  rhoai_supported "$SWITCH_TO" || die "use: ./deploy.sh switch-rhoai --to 3.4|3.5|3.6"
   oc whoami >/dev/null 2>&1 || die "not logged in, run 'oc login' first"
   oc auth can-i '*' '*' --all-namespaces >/dev/null 2>&1 || die "cluster-admin rights are required"
   if oc get application.argoproj.io maas-platform -n "$GITOPS_NS" >/dev/null 2>&1; then
@@ -961,10 +1043,13 @@ switch_rhoai() {
 
   local current channel
   current=$(rhoai_installed_version)
-  [[ "$SWITCH_TO" == "3.4" ]] && channel="stable-3.4" || channel="stable-3.x"
+  channel=$(rhoai_channel "$SWITCH_TO")
   step "Switch OpenShift AI ${current:-(not installed)} -> ${SWITCH_TO}"
 
-  if [[ -n "$current" && "$(cut -d. -f1,2 <<<"$current")" != "$SWITCH_TO" ]]; then
+  if rhoai_leftovers; then
+    warn "OpenShift AI is not installed, but an earlier uninstall left namespaces / CRDs behind: finishing it first"
+    uninstall_rhoai
+  elif [[ -n "$current" && "$(cut -d. -f1,2 <<<"$current")" != "$SWITCH_TO" ]]; then
     local models
     models=$(oc get inferenceservices.serving.kserve.io,llminferenceservices.serving.kserve.io -A --no-headers 2>/dev/null \
       | awk '{print $1 "/" $2}' || true)
@@ -980,7 +1065,11 @@ switch_rhoai() {
   install_rhoai "$channel"
 
   RHOAI_VERSION=""   # let preflight detect the new version
-  if [[ "$SWITCH_DEPLOY" == true ]]; then
+  if [[ "$SWITCH_DEPLOY" == true ]] && oc get namespace rhdh >/dev/null 2>&1; then
+    info "platform stack detected: redeploying the whole stack on OpenShift AI ${SWITCH_TO}"
+    RHOAI_VERSION="$SWITCH_TO"
+    deploy_stack_oc
+  elif [[ "$SWITCH_DEPLOY" == true ]]; then
     deploy_oc
   else
     info "next: ./deploy.sh oc"
@@ -989,7 +1078,7 @@ switch_rhoai() {
 
 # ----------------------------------------------------------------------------- OpenShift 4.22 platform stack
 # namespace | CSV name prefix | label | Subscription (= package) name
-STACK_CSVS="redhat-ods-operator|rhods-operator|OpenShift AI 3.4|rhods-operator
+STACK_CSVS="redhat-ods-operator|rhods-operator|OpenShift AI|rhods-operator
 openshift-operators|rhcl-operator|Connectivity Link|rhcl-operator
 openshift-lws-operator|leader-worker-set|LeaderWorkerSet|leader-worker-set
 cert-manager-operator|cert-manager-operator|cert-manager|openshift-cert-manager-operator
@@ -1017,8 +1106,10 @@ openshift-opentelemetry-operator|openshift-opentelemetry-operator"
 
 # Succeeded CSV with this prefix in ANY namespace: also accepts operators that were already
 # installed on the cluster before this script ran (other namespace, other subscription name)
+# Copied CSVs (all-namespaces operators: one copy per namespace, full spec each) are filtered on the
+# server: with ~100 namespaces the unfiltered list is so big the API stream breaks after a minute.
 csv_ok_anywhere() {
-  local out; out=$(oc get csv -A -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase}{"\n"}{end}' 2>/dev/null || true)
+  local out; out=$(oc get csv -A -l '!olm.copiedFrom' --chunk-size=20 -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase}{"\n"}{end}' 2>/dev/null || true)
   grep -Eq "^${1}.* Succeeded$" <<<"$out"
 }
 
@@ -1080,7 +1171,7 @@ drop_duplicate_subscriptions() {
 drop_duplicate_operatorgroups() {
   local ns og n
   while IFS='|' read -r ns og; do
-    n=$(oc get operatorgroups -n "$ns" --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    n=$(oc get operatorgroups -n "$ns" --no-headers 2>/dev/null | wc -l | tr -d ' ' || true)
     if [[ "$n" -gt 1 ]] && oc get operatorgroup "$og" -n "$ns" >/dev/null 2>&1; then
       oc delete operatorgroup "$og" -n "$ns" >/dev/null 2>&1 || true
       warn "namespace ${ns} already had an OperatorGroup, removed the duplicate '${og}' this script added"
@@ -1141,7 +1232,7 @@ olm_heal() {
       done
       (( missing )) || continue
       plans+="$(awk '{print $1 "/" $2}' <<<"$line")"$'\n'
-    done < <(oc get installplan -A -o jsonpath='{range .items[?(@.status.phase=="Failed")]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.status.message}{.status.conditions[*].message}{"\n"}{end}' 2>/dev/null \
+    done < <(oc get installplan -A --chunk-size=20 -o jsonpath='{range .items[?(@.status.phase=="Failed")]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.status.message}{.status.conditions[*].message}{"\n"}{end}' 2>/dev/null \
       | grep -E 'failed calling webhook|no endpoints available' || true)
     plans=${plans%$'\n'}
     for ip in $plans; do
@@ -1253,26 +1344,63 @@ rollouts_ready() { [[ "$(oc get pods -n argo-rollouts --no-headers 2>/dev/null |
 
 stack_issue() { STACK_ISSUES="${STACK_ISSUES} $1"; warn "$1 not ready yet, continuing"; }
 
-# The full stack pulls ~80 GiB of container images (vLLM CPU, GitLab, Dev Spaces, RHDH, OpenShift AI,
-# operator catalogs, ...). On a single-node cluster with a 100 GiB root disk that crosses the
-# kubelet's 15% free-disk eviction threshold: the node gets the disk-pressure taint, new pods are
-# not scheduled and running pods are evicted. Warn before installing anything.
+# Single-node clusters need kubelet tuning before the stack goes on (stack/capacity/kubelet-eviction-sno.yaml):
+#  * the full stack pulls ~80 GiB of images (vLLM CPU, GitLab, Dev Spaces, RHDH, OpenShift AI, ...): on a
+#    100 GiB root disk that crosses the default 15% free-disk eviction threshold (disk-pressure taint,
+#    evictions);
+#  * it runs ~260 pods, more than the default 250 per node ("Too many pods").
+# Applying or changing the KubeletConfig reboots the node; this waits for that.
 STACK_MIN_DISK_GIB=${STACK_MIN_DISK_GIB:-200}
+SNO_KUBELET_CFG="${ROOT_DIR}/stack/capacity/kubelet-eviction-sno.yaml"
 stack_capacity_check() {
-  local nodes node cap small=""
-  nodes=$(oc get nodes -l node-role.kubernetes.io/worker -o name 2>/dev/null)
-  for node in $nodes; do
-    cap=$(oc get --raw "/api/v1/nodes/${node#node/}/proxy/stats/summary" 2>/dev/null | tr -d '\n ' \
-      | grep -oE '"fs":\{[^}]*\}' | head -1 | grep -oE '"capacityBytes":[0-9]+' | cut -d: -f2)
-    [[ -n "$cap" ]] || continue
-    (( cap / 1073741824 < STACK_MIN_DISK_GIB )) && small+=" ${node#node/}($(( cap / 1073741824 )) GiB)"
-  done
-  if [[ "$(wc -l <<<"$nodes" | tr -d ' ')" == 1 && -n "$small" ]]; then
-    warn "single worker node with a small root disk:${small}. The full stack needs about ${STACK_MIN_DISK_GIB} GiB of"
-    info "     disk on one node (images alone ~80 GiB); below that the node gets disk pressure and evicts pods."
-    info "     Grow the root volume first (cloud console), or use a cluster with more / bigger nodes. Or lower"
-    info "     the eviction thresholds (reboots the node, ~20 min): oc apply -f stack/capacity/kubelet-eviction-sno.yaml"
+  local nodes node cap small="" before after
+  nodes=$(oc get nodes -o name 2>/dev/null || true)
+  [[ "$(wc -l <<<"$nodes" | tr -d ' ')" == 1 ]] || return 0
+  node=${nodes#node/}
+  cap=$(oc get --raw "/api/v1/nodes/${node}/proxy/stats/summary" 2>/dev/null | tr -d '\n ' \
+    | grep -oE '"fs":\{[^}]*\}' | head -1 | grep -oE '"capacityBytes":[0-9]+' | cut -d: -f2 || true)
+  [[ -n "$cap" ]] && (( cap / 1073741824 < STACK_MIN_DISK_GIB )) && small=" (root disk $(( cap / 1073741824 )) GiB)"
+  if [[ "${STACK_SNO_TUNING:-${STACK_EVICTION_TUNING:-true}}" != true ]]; then
+    warn "single-node cluster${small}: STACK_SNO_TUNING=false, not tuning the kubelet (expect evictions / 'Too many pods')"
+    return 0
   fi
+  before=$(oc get kubeletconfig disk-eviction-sno -o jsonpath='{.spec.kubeletConfig}' 2>/dev/null || true)
+  after=$(oc apply -f "$SNO_KUBELET_CFG" --dry-run=server -o jsonpath='{.spec.kubeletConfig}' 2>/dev/null || true)
+  if [[ -n "$before" && "$before" == "$after" ]]; then
+    ok "single-node kubelet tuning in place (5% free-disk eviction, image GC from 70%, 500 pods): KubeletConfig disk-eviction-sno"
+    wait_mcp_rollout master
+    return 0
+  fi
+  warn "single-node cluster${small}: tuning the kubelet (free-disk eviction at 5%, image GC from 70%, max 500 pods),"
+  info "     stack/capacity/kubelet-eviction-sno.yaml. This REBOOTS the node now: the API is gone for ~15-25 min."
+  info "     (STACK_SNO_TUNING=false skips this; expect evictions and 'Too many pods' then)"
+  local old; old=$(oc get mcp master -o jsonpath='{.spec.configuration.name}' 2>/dev/null || true)
+  oc apply -f "$SNO_KUBELET_CFG" >/dev/null
+  wait_until 600 "Machine Config for the kubelet change rendered" bash -c \
+    "n=\$(oc get mcp master -o jsonpath='{.spec.configuration.name}' 2>/dev/null); [[ -n \"\$n\" && \"\$n\" != '${old}' ]]" \
+    || warn "no new rendered config for pool master (already applied?), checking the pool"
+  wait_mcp_rollout master
+}
+
+mcp_cond() { oc get mcp "$1" -o jsonpath="{.status.conditions[?(@.type==\"$2\")].status}" --request-timeout=15s 2>/dev/null; }
+# The pool is done when the config it REPORTS (status, set only once every node runs it) is the one it
+# should run (spec) and it is no longer updating. (KubeletConfig "Success" turns True as soon as the
+# MachineConfig is rendered, long before the reboot.)
+mcp_done() {
+  local spec status
+  spec=$(oc get mcp "$1" -o jsonpath='{.spec.configuration.name}' --request-timeout=15s 2>/dev/null) || return 1
+  status=$(oc get mcp "$1" -o jsonpath='{.status.configuration.name}' --request-timeout=15s 2>/dev/null) || return 1
+  [[ -n "$spec" && "$spec" == "$status" && "$(mcp_cond "$1" Updated)" == True && "$(mcp_cond "$1" Updating)" == False ]] && api_reachable
+}
+# Machine Config rollout (node reboot on a single-node cluster). Every oc call fails while the node
+# reboots; wait_until just keeps retrying.
+wait_mcp_rollout() {
+  local pool=$1
+  wait_until 3600 "Machine Config pool ${pool} updated (node rebooted if needed, API back)" mcp_done "$pool" \
+    || die "pool ${pool} still updating: oc get mcp ${pool}; oc get nodes"
+  wait_until 1200 "all cluster operators available" bash -c \
+    "oc get co --no-headers 2>/dev/null | grep -q . && ! oc get co --no-headers 2>/dev/null | awk '\$3!=\"True\"' | grep -q ." \
+    || warn "some cluster operators still unavailable: oc get co"
 }
 
 stack_preflight() {
@@ -1284,18 +1412,24 @@ stack_preflight() {
   if [[ "$ocp" == 4.22.* ]]; then ok "OpenShift ${ocp}"
   else warn "OpenShift ${ocp:-unknown}: this stack is written and pinned for 4.22 (OpenShift AI 3.4 supports 4.19.9+ to 4.22)"; fi
   stack_capacity_check
-  local current; current=$(rhoai_installed_version)
-  if [[ -n "$current" && "$(cut -d. -f1,2 <<<"$current")" != "3.4" ]]; then
-    die "OpenShift AI ${current} is installed, the stack pins 3.4. Run './deploy.sh switch-rhoai --to 3.4 --no-deploy' first"
+  # OpenShift AI version: --rhoai-version, else the installed one, else 3.4 (latest stable line)
+  local current; current=$(rhoai_installed_version); current=$(cut -d. -f1,2 <<<"$current")
+  RHOAI_VERSION=${RHOAI_VERSION:-${current:-3.4}}
+  rhoai_supported "$RHOAI_VERSION" || die "the stack supports OpenShift AI 3.4, 3.5 and 3.6 (--rhoai-version)"
+  if [[ -n "$current" && "$current" != "$RHOAI_VERSION" ]]; then
+    die "OpenShift AI ${current} is installed, not ${RHOAI_VERSION}. Run './deploy.sh switch-rhoai --to ${RHOAI_VERSION}' (reinstalls and redeploys the stack)"
   fi
+  ok "OpenShift AI ${RHOAI_VERSION} (channel $(rhoai_channel "$RHOAI_VERSION"))"
   [[ -n "${HF_TOKEN:-}" ]] || oc get secret hf-token -n "$MODELS_NS" >/dev/null 2>&1 \
     || die "export HF_TOKEN first (Gemma is gated, see README 'Hugging Face token for Gemma')"
-  RHOAI_VERSION="3.4"
   WITH_OBSERVABILITY=true   # the tracing layer needs the Tempo + OpenTelemetry operators
 }
 
 apply_stack_subscriptions() {
-  apply_k "${ROOT_DIR}/stack/operators" maas-stack
+  # stack/operators pins OpenShift AI to stable-3.4; follow the chosen version instead
+  oc kustomize "${ROOT_DIR}/stack/operators" \
+    | sed "s/channel: stable-3.4\$/channel: $(rhoai_channel "${RHOAI_VERSION:-3.4}")/" \
+    | oc apply --server-side --force-conflicts --field-manager=maas-stack -f -
   apply_k "${ROOT_DIR}/observability/operators" maas-stack
   drop_duplicate_subscriptions
   drop_duplicate_operatorgroups
@@ -1368,7 +1502,23 @@ apply_layer() {
   apply_k "${ROOT_DIR}/${dir}" maas-stack
 }
 
-deployment_ready() { oc rollout status "deployment/$2" -n "$1" --timeout=10s; }
+deployment_ready() {
+  oc rollout status "deployment/$2" -n "$1" --timeout=10s && return 0
+  heal_stale_subpath_pods "$1"
+  return 1
+}
+# A pod that survives a node reboot (single-node: the kubelet tuning, or any restart) after its
+# ConfigMap changed can no longer start: "container create failed: mount .../volume-subpaths/...:
+# No such file or directory" (CreateContainerError, forever). Deleting it lets the controller create
+# a fresh pod. Typical victim: Developer Hub (dynamic-plugins.yaml mounted with subPath).
+heal_stale_subpath_pods() {
+  local p
+  for p in $(oc get pods -n "$1" -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.initContainerStatuses[*].state.waiting.message}{.status.containerStatuses[*].state.waiting.message}{"\n"}{end}' 2>/dev/null \
+             | grep 'volume-subpaths' | awk '{print $1}' || true); do
+    oc delete pod "$p" -n "$1" --wait=false >/dev/null 2>&1 \
+      && warn "pod ${1}/${p} lost its subPath mount (node reboot): deleted, its controller recreates it"
+  done
+}
 cr_ready() { oc wait "$2" -n "$1" --for=condition=Ready --timeout=10s; }
 
 # Single-node clusters: CPU *requests* run out long before CPU does. The OpenShift AI dashboard runs
@@ -1474,7 +1624,7 @@ deploy_stack_oc() {
   STACK=true
   stack_preflight
   install_stack_operators
-  install_rhoai "stable-3.4" nowait
+  install_rhoai "$(rhoai_channel "$RHOAI_VERSION")" nowait
   configure
   stack_bootstrap
   apply_layer stack/tracing "tracing (Tempo + OpenTelemetry collector)" \
@@ -1515,7 +1665,7 @@ deploy_stack_argocd() {
   while IFS='|' read -r ns prefix label sub; do
     wait_operator "$ns" "$prefix" "$label" "$sub" || stack_issue "operator:${label// /_}"
   done <<<"$STACK_CSVS"
-  install_rhoai "stable-3.4" nowait
+  install_rhoai "$(rhoai_channel "$RHOAI_VERSION")" nowait
   deploy_argocd          # MaaS + observability Applications and their glue
   wait_stack_services
   gitlab_seed || stack_issue gitlab-seed
@@ -1885,7 +2035,7 @@ v_check() {
 
 # --- predicates (print a short detail; return 0 ok, 2 warn, 1 fail)
 p_ocp() { local v; v=$(oc get clusterversion version -o jsonpath='{.status.desired.version}'); echo "$v"; [[ "$v" == 4.22.* ]] || return 2; }
-p_csv() { csv_ok_anywhere "$1" && { echo "Succeeded"; return 0; }; echo "no Succeeded CSV '$1*' (oc get csv -A | grep $1)"; return 1; }
+p_csv() { csv_ok_anywhere "$1" && { echo "Succeeded"; return 0; }; echo "no Succeeded CSV '$1*' (oc get csv -A -l '!olm.copiedFrom' | grep $1)"; return 1; }
 p_cond() {  # p_cond <ns|-> <kind/name> <condition>
   local nsarg=() st
   [[ "$1" != "-" ]] && nsarg=(-n "$1")
@@ -2154,7 +2304,7 @@ collect_debug() {
     sec "versions"
     run oc version
     run oc get clusterversion version -o jsonpath='{.status.desired.version}{"\n"}'
-    run oc get csv -A --no-headers -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase
+    run oc get csv -A -l '!olm.copiedFrom' --chunk-size=20 --no-headers -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase
     sec "nodes and capacity"
     run oc get nodes -o custom-columns=NAME:.metadata.name,CPU:.status.allocatable.cpu,MEM:.status.allocatable.memory,GPU:.status.allocatable.nvidia\.com/gpu
     run oc adm top nodes
@@ -2274,6 +2424,7 @@ deploy_oc() {
   # the playground key is minted for subscription small-models-free (governance, applied above):
   # on a blank cluster the first attempt in playground_instance runs before it exists
   [[ "$RHOAI_VERSION" == "3.4" ]] && playground_maas_keys
+  playground_ogx_instance
   done_banner
   if [[ -n "$FAILED_MODELS" ]]; then
     [[ "$STACK" == true ]] || die "not serving:${FAILED_MODELS} (details above). Fix, then re-run: ./deploy.sh wait"
@@ -2537,7 +2688,7 @@ case $CMD in
   wait)      need oc; wait_models; wait_modelrefs; [[ -z "$FAILED_MODELS" ]] || exit 1 ;;
   usage)     usage_report ;;
   observability) preflight; configure; bootstrap; deploy_observability_oc ;;
-  playground) preflight; enable_playground; playground_instance ;;
+  playground) preflight; enable_playground; playground_instance; playground_ogx_instance ;;
   hf-check)  hf_check_cmd ;;
   switch-rhoai) switch_rhoai ;;
   stack)     deploy_stack_oc ;;

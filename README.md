@@ -266,8 +266,16 @@ minutes on first start), then `./deploy.sh rhdh`.
   removed again, and so is a second OperatorGroup in a namespace that already had one. When OLM
   reports a problem (ResolutionFailed, TooManyOperatorGroups, unsupported install mode, failed
   CSV) the script prints it after 2 minutes and moves on instead of waiting 20.
-* **OpenShift AI version.** The stack pins 3.4 (`stable-3.4`). If another version is installed,
-  run `./deploy.sh switch-rhoai --to 3.4 --no-deploy` first.
+* **OpenShift AI version.** The stack follows the installed OpenShift AI (3.4 or 3.6; 3.5 works
+  too), or `--rhoai-version`; on a cluster without OpenShift AI it installs 3.4 (`stable-3.4`).
+  `./deploy.sh stack --rhoai-version 3.6` installs 3.6 (channel `beta`, early access, until a
+  `stable-3.6` channel exists). Moving an existing stack: `./deploy.sh switch-rhoai --to 3.6`
+  (see "Switching OpenShift AI version"); it redeploys the whole stack afterwards.
+* **Single-node clusters** (one node, e.g. a 100 GiB sandbox): the stack applies
+  `stack/capacity/kubelet-eviction-sno.yaml` first (free-disk eviction at 5% instead of 15%, unused
+  images removed from 70% disk use instead of 85%, max 500 pods instead of 250: the stack runs
+  ~260 pods). That reboots the node once (~20 min); the
+  script waits. `STACK_SNO_TUNING=false` skips it.
 * **Gateway API and Service Mesh side by side.** On 4.22 the ingress operator runs the MaaS
   gateway through its embedded Sail library, not through an OLM subscription, so installing
   Service Mesh 3 does not collide with it. The mesh additionally only manages namespaces labelled
@@ -441,13 +449,17 @@ curl -sI -H "Authorization: Bearer $T" https://huggingface.co/google/gemma-3-270
 No token at all: point Gemma at an ungated copy of the same weights (Gemma license terms still
 apply), e.g. `uri: hf://unsloth/gemma-3-270m-it` in `models/gemma-3-270m-it/llminferenceservice.yaml`.
 
-### Switching OpenShift AI version (3.5 <-> 3.4)
+### Switching OpenShift AI version (3.4 <-> 3.5 <-> 3.6)
 
 ```bash
 export HF_TOKEN=hf_...
-./deploy.sh switch-rhoai --to 3.4        # asks you to type 'switch' before touching anything
-./deploy.sh switch-rhoai --to 3.5        # back to the stable-3.x channel
+./deploy.sh switch-rhoai --to 3.6        # asks you to type 'switch' before touching anything (--yes: don't ask)
+./deploy.sh switch-rhoai --to 3.4        # back to stable-3.4
+./deploy.sh switch-rhoai --to 3.5        # stable-3.5
 ```
+
+Channels: 3.4 `stable-3.4`, 3.5 `stable-3.5`, 3.6 `stable-3.6` once it exists, until then `beta`
+(3.6.0-ea, early access). 3.6 has no in-place upgrade path from 3.4 in OLM either.
 
 OLM cannot downgrade an operator, so this is a **reinstall**, not an upgrade:
 
@@ -456,8 +468,12 @@ OLM cannot downgrade an operator, so this is a **reinstall**, not an upgrade:
 | 1 | Removes `governance/`, `maas-models` and the PoC database `maas-db` (MaaS API keys are lost) |
 | 2 | Documented CLI uninstall (`delete-self-managed-odh` ConfigMap): the operator removes its components and `redhat-ods-*` namespaces |
 | 3 | Deletes the operator Subscription + CSV, leftover webhooks and **all OpenShift AI CRDs**. Required: 3.5 stores for example LLMInferenceService as `v1alpha2`, and OLM refuses a 3.4 CRD that drops a stored version |
-| 4 | Installs the operator from `stable-3.4` (latest 3.4.z) or `stable-3.x`, and a lean DSC from `rhoai/datasciencecluster-<version>.yaml` |
-| 5 | Runs the normal `./deploy.sh oc` (skip with `--no-deploy`) |
+| 4 | Deletes the namespaces the operator leaves behind (3.4.6 keeps `redhat-ods-applications` with maas-api, maas-controller and mlflow running) |
+| 5 | Installs the operator from the version's channel, and a lean DSC from `rhoai/datasciencecluster-<version>.yaml` |
+| 6 | Runs `./deploy.sh stack` when the platform stack is installed (namespace `rhdh` exists), else the normal `./deploy.sh oc` (skip with `--no-deploy`) |
+
+An interrupted switch can simply be started again: when OpenShift AI is gone but its namespaces or
+CRDs are still there, the uninstall is finished first.
 
 Before confirming, the script lists every InferenceService / LLMInferenceService in the cluster:
 they disappear with their CRDs. User projects themselves, Kuadrant, the MaaS gateway and the
@@ -468,6 +484,14 @@ What changes on 3.4: the playground works through the regular `llamastackoperato
 OGX module issue), MaaS lives in `redhat-ods-applications`, and the logs based usage dashboards
 (Loki) do not exist; the metrics based MaaS observability dashboard does. Gateway telemetry needs
 3.4.4 or newer and is skipped on older 3.4.z builds.
+
+What changes on 3.6 (compared to 3.4; the layout is that of 3.5): MaaS is part of the `aigateway`
+component and maas-api runs in `redhat-ai-gateway-infra`; the playground backend is OGX
+(`ogx: Managed`, it installs cleanly on 3.6.0-ea, unlike some 3.5.x builds) instead of the Llama
+Stack operator, so there is no ready-made playground in `ai-tenants`: create one in Gen AI studio >
+Playground; MLflow (`mlflowoperator`) works as on 3.4; the logs based usage dashboards (Loki) are
+added. Manifests: `rhoai/datasciencecluster-3.6.yaml`, `platform/50-rhoai/rhoai-3.6`,
+`platform/overlays/rhoai-3.6`, `observability/overlays/rhoai-3.6`.
 
 ### Token consumption dashboards
 

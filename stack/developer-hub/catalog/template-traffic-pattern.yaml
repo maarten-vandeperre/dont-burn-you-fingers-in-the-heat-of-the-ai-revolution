@@ -99,6 +99,6 @@ spec:
       - title: rag-service in the catalog
         entityRef: component:default/rag-service
       - title: Kiali graph (versioned)
-        url: https://kiali-istio-system.apps.ocp.7h57k.sandbox329.opentlc.com/console/graph/namespaces/?namespaces=ai-demo&graphType=versionedApp
+        url: https://kiali-istio-system.apps.ocp.tjr4g.sandbox2138.opentlc.com/console/graph/namespaces/?namespaces=ai-demo&graphType=versionedApp
       - title: Demo UI (Traffic patterns tab)
-        url: https://ai-demo-ai-demo.apps.ocp.7h57k.sandbox329.opentlc.com
+        url: https://ai-demo-ai-demo.apps.ocp.tjr4g.sandbox2138.opentlc.com

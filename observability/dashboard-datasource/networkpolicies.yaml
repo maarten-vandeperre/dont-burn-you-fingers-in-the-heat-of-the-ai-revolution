@@ -45,7 +45,9 @@ spec:
           protocol: TCP
   policyTypes: [Ingress]
 ---
-# Lets the perses-auth-fix job (same namespace) reach the Perses API.
+# Lets the perses-auth-fix job (same namespace) reach the Perses API. Selects Perses by
+# managed-by: its app.kubernetes.io/name is "perses" on some COO builds and "data-science-perses"
+# on others (a selector on the name silently matches nothing and the job times out).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -54,7 +56,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: perses
+      app.kubernetes.io/managed-by: perses-operator
   ingress:
     - from:
         - podSelector: {}

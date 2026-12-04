@@ -315,7 +315,7 @@ filter_chains:
       - filter: headers
         request_set:
           - name: Host
-            value: maas.apps.ocp.7h57k.sandbox329.opentlc.com   # rewritten by ai-gateways.sh deploy
+            value: maas.apps.ocp.q949g.sandbox2261.opentlc.com   # rewritten by ai-gateways.sh deploy
       # Praxis calls MaaS as ONE consumer with its own MaaS key (Secret praxis-maas-key, env
       # MAAS_API_KEY), for every request on this listener:
       #  - the Anthropic translation strips the caller's x-api-key / Authorization on purpose (an
