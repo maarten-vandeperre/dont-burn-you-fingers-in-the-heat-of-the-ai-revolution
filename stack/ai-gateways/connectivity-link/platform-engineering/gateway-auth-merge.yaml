@@ -37,6 +37,15 @@ spec:
           credentials:
             authorizationHeader:
               prefix: Bearer
+        api-key-header:                  # "x-api-key: <key>" (Anthropic SDKs, Kaiden), see api-policies.yaml
+          apiKey:
+            allNamespaces: true
+            selector:
+              matchLabels:
+                llm-gateway/consumer: "true"
+          credentials:
+            customHeader:
+              name: x-api-key
       response:
         success:
           headers:

@@ -10,7 +10,7 @@ company's model, and shows what each place stops and what it doesn't:
 
 | Where | Sandbox | Who sets the rules | Part |
 |---|---|---|---|
-| **Laptop** | **Kaiden**: a desktop app (Podman Desktop family) that runs each agent in an **OpenShell** sandbox in a Podman container (or a libkrun micro-VM), with network presets and a secret vault | the developer, from a policy file in the repo (`.kaiden/workspace.json`) | A |
+| **Laptop** | **Kaiden**: a desktop app (Podman Desktop family) that runs each agent in an **OpenShell** sandbox on a local gateway (a libkrun micro-VM or a Podman container), with network presets and a secret vault | the developer, from a policy file in the repo (`.kaiden/workspace.json`) | A |
 | **Anywhere** | **Claude Code itself**: managed settings (model, permissions, no bypass mode) baked into the image | the platform team (`/etc/claude-code/managed-settings.json`) | B |
 | **OpenShift Dev Spaces** | a workspace pod in the developer's namespace, the key automounted from a Secret, an **EgressFirewall** around the namespace | the platform team (cluster-admin: the developer can't remove the fence) | C |
 | **OpenShift + OpenShell** | the **OpenShell** gateway on the cluster: one sandbox pod per agent, a supervisor next to it that inspects **every request per binary**, Landlock on the filesystem, the key replaced by a **placeholder** | the platform team (policies, credential profiles), changed live | D |
@@ -52,12 +52,142 @@ Praxis): every agent has its own consumer key, quota and model aliases, and none
 
 **Duration:** 35 minutes (A 8, B 7, C 8, D 10, E 2). Every part also works on its own.
 
-> **What is tested and what isn't.** Parts B and C ran end to end on this cluster (outputs below
-> are real). Part D needs a cluster-admin to install OpenShell (`openshell-install`) and the
-> `openshell` CLI on your laptop; its commands and files are written against OpenShell 0.1.9's
-> docs and upstream's own OpenShift test setup, but **were not run here yet**. Part A (Kaiden) is
-> a desktop app; the steps follow the Kaiden docs and weren't rehearsed on this laptop. Rehearse A
-> and D once before you present them.
+> **What is tested and what isn't.** Parts B, C and D ran end to end on this cluster (outputs
+> below are real). Part A: the company LLM API side is tested (the `/anthropic` endpoint with an
+> `x-api-key` key and its model list, as Kaiden's Claude provider calls them); the Kaiden screens
+> follow Kaiden 0.4.4's source and weren't clicked through here. Rehearse A once before you present.
+
+---
+
+## How it works: Kaiden and OpenShell
+
+Read this once before presenting; the parts below refer back to it.
+
+### Who does what
+
+**OpenShell** is the sandbox runtime. **Kaiden** is a desktop front-end for it, not a sandbox of its
+own: every Kaiden workspace is an OpenShell sandbox, created on an **OpenShell gateway**. The
+`openshell` CLI and Kaiden are two clients of the same gateways (both read
+`~/.config/openshell/gateways/`). That is why your Kaiden *Workspaces* list also shows `claude-dev`
+from Part D, on gateway `openshift`.
+
+```
+ clients (laptop)                gateway                         compute driver          sandbox
+ ┌──────────────────┐   gRPC   ┌───────────────────────────┐   ┌──────────────────┐   ┌──────────────────────────┐
+ │ Kaiden (UI)      │──mTLS───▶│ OpenShell gateway         │──▶│ laptop:          │──▶│ workload: the agent      │
+ │ openshell CLI    │          │  sandboxes, policies,     │   │  VM (libkrun) or │   │  (Claude Code, a shell)  │
+ │ ./deploy.sh ...  │          │  providers (keys),        │   │  Podman          │   │  Landlock + seccomp      │
+ └──────────────────┘          │  profiles, decision logs  │   │ OpenShift:       │   │ supervisor (trusted):    │
+                               │                           │   │  Kubernetes      │   │  L4/L7 proxy, key        │
+   gateways known to this      │ laptop: kaiden-local,     │   │  (Agent Sandbox  │   │  injection, policy       │
+   laptop (Kaiden + CLI):      │  127.0.0.1, Kaiden starts │   │  CRD, 2 pods)    │   │  engine, OCSF logs       │
+   kaiden-local, openshift     │ cluster: openshift, Route │   └──────────────────┘   └──────────────────────────┘
+                               │  + client certificate     │
+                               └───────────────────────────┘
+```
+
+The same policy language, provider (key) mechanism and logs on both gateways: what a developer tries
+in Kaiden is what the platform runs in Part D. The differences are who owns the gateway (the
+developer vs the platform team) and the compute driver (a micro-VM or container on the laptop, two
+pods on OpenShift).
+
+### The four controls of a sandbox
+
+| Control | Enforced by | Example | Changeable live? |
+|---|---|---|---|
+| **Network**: which binary may reach which host and port, and for REST which method and path | the supervisor: every connection of the workload goes through its proxy, which identifies the calling binary (`/proc`: real path and hash) | `git-remote-https` may `GET .../info/refs` and `POST .../git-upload-pack` on github.com; nobody may `POST .../git-receive-pack` (push) | yes (`openshell policy update/set`, Kaiden workspace settings) |
+| **Credentials**: the agent gets a placeholder, the supervisor puts the real key on the wire, only towards the hosts of its provider profile | provider + provider profile on the gateway | in the sandbox `ANTHROPIC_AUTH_TOKEN=openshell:resolve:env:...`; the request to the LLM API leaves with the real key | yes (provider update) |
+| **Filesystem**: what may be read, what written | Landlock in the workload (kernel, unprivileged) | `/sandbox`, `/tmp` writable; `/usr`, `/etc` read-only; the rest invisible | no, new sandbox |
+| **Processes**: which system calls | a seccomp filter in the workload, plus no capabilities and no privilege escalation (restricted-v2 on OpenShift) | the agent can't make itself root or switch off the other three | no, new sandbox |
+
+### One request, step by step
+
+Claude Code in a sandbox calls the company LLM API, then `curl` tries the same, then `curl` tries
+`example.com`:
+
+```
+ workload                         supervisor (proxy + policy engine)                        internet / cluster
+ ┌────────────────────┐          ┌────────────────────────────────────────────────┐
+ │ claude ────────────┼─────────▶│ 1 who?   /usr/.../claude.exe (path + hash)      │
+ │  POST /anthropic/  │          │ 2 where? llm-gateway.<apps>:443                 │
+ │  v1/messages       │          │ 3 rule?  provider profile company-llm: this     │
+ │  Authorization:    │          │          binary, this host, /anthropic/** → yes │
+ │  Bearer openshell: │          │ 4 key:   placeholder → sk-llm-sandbox-...       │─────▶ llm-gateway ✓
+ │  resolve:env:...   │          │ 5 log:   ALLOWED                                │
+ │                    │          ├────────────────────────────────────────────────┤
+ │ curl ──────────────┼─────────▶│ same host, but /usr/bin/curl has no rule        │
+ │                    │◀─refused─│  DENIED (and it never gets a key anyway)        │
+ │ curl example.com ──┼─────────▶│ no rule for the host                            │
+ │                    │◀─refused─│  DENIED  transparent_tcp_policy_denied          │
+ └────────────────────┘          └────────────────────────────────────────────────┘
+```
+
+The decisions, as `openshell logs claude-dev` shows them (real output from this cluster, shortened):
+
+```
+NET:OPEN  [MED]  DENIED  /usr/bin/curl(0) -> example.com:443 [reason:transparent_tcp_policy_denied]
+NET:OPEN  [INFO] ALLOWED /usr/libexec/git-core/git-remote-http(0) -> github.com:443 [policy:github_readonly engine:opa]
+HTTP:GET  [INFO] ALLOWED GET  https://github.com/openkaiden/kaiden/info/refs       [policy:github_readonly engine:l7]
+HTTP:POST [INFO] ALLOWED POST https://github.com/openkaiden/kaiden/git-upload-pack [policy:github_readonly engine:l7]
+```
+
+`engine:opa` is the connection check (binary, host, port), `engine:l7` the check of each HTTP
+request on that connection (method, path).
+
+### How Kaiden turns a workspace into an OpenShell sandbox
+
+What you pick in Kaiden's *Create Workspace* wizard (or what the project's `.kaiden/workspace.json`
+says) becomes OpenShell objects on the chosen gateway:
+
+| In Kaiden | In OpenShell |
+|---|---|
+| Gateway (Workspace step; the dropdown appears once Kaiden knows more than one) | where the sandbox is created: `kaiden-local` (laptop) or `openshift` (cluster) |
+| Project folder | `kaiden-local`: **bind-mounted** read-write (the agent's edits land in your folder). A remote gateway: **uploaded** as a copy |
+| Agent & Model (Claude Code, model `cloud`) | the agent's image and command; the model goes into Claude Code's settings |
+| LLM provider key (Settings > Models) | a **provider** on the gateway, from a copy of the Anthropic provider profile pointed at your base URL: the agent sees a placeholder, the supervisor adds the key towards that host only |
+| Networking: *Deny All*, *Developer Preset* (`registry.npmjs.org`, `pypi.python.org`), extra hosts; in `workspace.json`: `"network": {"mode": "deny", "hosts": [...]}` | network rule `kdn-network`: those hosts on 443 and 80, **for any binary** (`/**`), plus rule `kdn-model` for the model host |
+| File System: *No host filesystem access* (recommended) or *Custom Paths* | no extra mounts, or extra bind mounts |
+| `"environment"` in `workspace.json` | environment variables of the sandbox (here: `ANTHROPIC_BASE_URL`, written by `./deploy.sh agent-sandboxes kaiden`) |
+
+The difference with Part D is in that table: Kaiden's network rules are **per host, for every
+binary**, and the developer edits them. Part D's are **per binary and per path**, and only the
+platform team changes them.
+
+### Example: the sample project's policy, both ways
+
+The same intent, "packages from npm and PyPI, nothing else", as the developer writes it for Kaiden
+and as the platform team writes it for OpenShell:
+
+```json
+// stack/agent-sandboxes/sample-project/.kaiden/workspace.json (developer, in git)
+{ "network": { "mode": "deny",
+               "hosts": ["registry.npmjs.org", "pypi.org", "files.pythonhosted.org"] } }
+```
+
+```yaml
+# stack/agent-sandboxes/openshell/policy.yaml (platform team), one of its rules
+network_policies:
+  npm_registry:
+    endpoints: [{host: registry.npmjs.org, port: 443, protocol: rest, enforcement: enforce, access: read-only}]
+    binaries: [{path: /usr/bin/node-22}]        # only npm (a Node.js script), only GET
+```
+
+With the first, `curl https://registry.npmjs.org/...` works too, and so does a `PUT` (publishing a
+package). With the second, only Node.js may go there, and only to read.
+
+### Kaiden's two terminals
+
+A Kaiden workspace has two terminal tabs, both **inside the sandbox** (neither is a shell on your
+Mac):
+
+| Tab | What runs in it | Use it to |
+|---|---|---|
+| **Agent's Terminal** | a shell in which Kaiden starts the agent's command (`claude`): the interactive Claude Code session. Kaiden keeps it running when you close the tab or the window; reopening reattaches and replays the screen | work with the agent: give it the task, approve its tool calls |
+| **Shell Terminal** | a second, plain shell in the same sandbox, without an agent (also kept running) | look over the agent's shoulder: run the tests, `git diff`, try `curl` or `ls ~/.ssh` (A3) |
+
+Same sandbox, same policy, same placeholder key: what you type in the Shell Terminal is exactly as
+restricted as what the agent does. (A sandbox Kaiden didn't create, like `claude-dev`, has no agent
+command: there, Agent's Terminal opens a plain shell too.)
 
 ---
 
@@ -73,12 +203,13 @@ Praxis): every agent has its own consumer key, quota and model aliases, and none
    ```
 3. Part D (once, cluster-admin, and the `openshell` CLI 0.1.9 on your laptop):
    ```bash
-   brew install ai-openshell/tap/openshell     # or the release archive, see "Part D before you start"
+   ./deploy.sh agent-sandboxes openshell-cli   # the CLI into ~/.local/bin (there is no Homebrew tap)
    ./deploy.sh agent-sandboxes openshell-install
    ./deploy.sh agent-sandboxes openshell-connect
    ./deploy.sh agent-sandboxes openshell-sandbox
    ```
-4. Part A: Podman Desktop running, Kaiden installed (see Part A).
+4. Part A: Kaiden installed, a local gateway and the Claude provider set up (A1), then
+   `./deploy.sh agent-sandboxes kaiden` (key, URL, the sample project's `.kaiden/workspace.json`).
 5. Tabs: the Dev Spaces dashboard (`https://devspaces.<apps>/dashboard/`), the demo 15 console
    (gateway metrics per consumer), IntelliJ on `stack/agent-sandboxes/`.
 
@@ -87,61 +218,92 @@ Praxis): every agent has its own consumer key, quota and model aliases, and none
 ## Part A: Kaiden, the agent sandbox on the laptop (8 minutes)
 
 **What we're doing.** The developer runs Claude Code on their own machine, but not *on* their
-machine: Kaiden puts it in an OpenShell sandbox in a Podman container. The project folder is
-mounted, the rest of the laptop (home directory, SSH keys, cloud credentials) isn't. Network access
-follows a preset. Keys live in the macOS Keychain and are injected at the sandbox boundary.
+machine: Kaiden puts it in an OpenShell sandbox on a local gateway (a libkrun micro-VM or a Podman
+container). The project folder is mounted, the rest of the laptop (home directory, SSH keys, cloud
+credentials) isn't. Network access follows the project's policy. The model key stays in Kaiden
+(macOS Keychain) and reaches the sandbox only as a placeholder. See
+[How it works](#how-it-works-kaiden-and-openshell) for what happens underneath.
 
-**A1. Install and connect a model.**
+**A1. Kaiden, a local gateway and the company model.** (Once, before the demo.)
 * **Do:**
-  1. Podman Desktop running (Kaiden needs Podman: `podman machine list` shows a running machine).
-  2. Download Kaiden for Apple Silicon from the
-     [Kaiden releases](https://github.com/openkaiden/kaiden/releases) and start it. On first start
-     it offers to install the OpenShell CLI it needs (Settings > CLI Tools).
-  3. Models > **LLM Providers** > **Claude**, with a custom base URL: the company LLM API.
-     `./deploy.sh agent-sandboxes kaiden` prints the URL and a key of its own (consumer `laptop`):
+  1. Install Kaiden (Kaiden 0.4.4 at the time of writing; it updates itself):
+     ```bash
+     brew tap openkaiden/kaiden
+     brew trust --cask openkaiden/kaiden/kaiden   # recent Homebrew refuses casks from untrusted taps
+     brew install --cask kaiden
      ```
-     Base URL : https://llm-gateway.<apps>/anthropic
-     API key  : sk-llm-laptop-...
-     Model    : cloud     (alias of gpt-4o-mini; 'smart' = in-cluster Qwen)
-     ```
-     Or, fully local: Models > **Local** shows Ollama when it's running (`ollama list`: on this
-     laptop `qwen3.5:4b` and `gemma4:12b` are there).
-* **What happens:** Kaiden keeps the key in the Keychain and injects it at its routing layer; the
-  agent in the sandbox never handles it.
+     On first start it offers to install the OpenShell binaries it needs.
+  2. `./deploy.sh agent-sandboxes kaiden`: creates the `laptop` consumer key, prints the base URL
+     and the key, and writes this cluster's LLM API URL into the sample project's
+     `.kaiden/workspace.json` (see A2).
+  3. **Settings** (gear, bottom left) > OpenShell > **Gateways**: you need a local gateway, normally
+     `kaiden-local` (Kaiden's default). If only `openshift` is listed (registered by Part D's
+     `openshell-connect`), **create a local gateway**: driver **VM** (a libkrun micro-VM per sandbox)
+     or **Podman** (needs a running Podman machine, `podman machine list`), name `kaiden-local`, and
+     start it. The `openshift` gateway may stay: it's Part D's.
+  4. **Settings** > AI tools > **Models** > **LLM Providers** > **Claude**: API key = the `laptop`
+     key, custom base URL = `https://llm-gateway.<apps>/anthropic` (both from step 2). Kaiden lists
+     the models through the company API: `cloud` (gpt-4o-mini, gold tier), `smart` (in-cluster
+     Qwen), `fast` (in-cluster Gemma). Or, fully local: **Models** > **Local** shows Ollama when it
+     runs.
+* **What happens:** the key goes into Kaiden's secret storage (the macOS Keychain). For each
+  workspace, Kaiden turns it into an OpenShell provider on the gateway: the agent gets a
+  placeholder, the supervisor puts the key on requests to the LLM API host only.
 * **Say:** "Same model, same quota, same audit trail as the agents on the cluster: the laptop is
   just one more consumer of the company LLM API."
 
-**A2. A sandbox for the sample project.**
-* **Do:** Sandboxes > **+ New Workspace**, folder `stack/agent-sandboxes/sample-project`. Kaiden
-  finds [`.kaiden/workspace.json`](../../stack/agent-sandboxes/sample-project/.kaiden/workspace.json)
-  and asks *Start as-is / Merge / Replace*: **Start as-is**. Agent: **Claude Code**, model **cloud**.
-  File system: **No host filesystem access** (only the project folder). Then start a session
-  (Work view) with the task:
-  *"Run the unit tests with python3 -m unittest, find the bug in pricing.py, fix it, run the tests
-  again and summarize the fix in two sentences."*
-* **Configured by:** the policy travels with the project, in git:
+**A2. A workspace for the sample project.**
+* **Do:** **Workspaces** > **Create Workspace**. The wizard has five steps: Workspace, Agent &
+  Model, Tools & Secrets, File System, Networking.
+  1. *Workspace*: gateway **kaiden-local** (the dropdown is there because Kaiden knows two
+     gateways), project folder `stack/agent-sandboxes/sample-project`. Kaiden says *An existing
+     workspace configuration was found in this folder*.
+  2. Click **Start workspace as-is**: the folder's `.kaiden/workspace.json` is used unchanged.
+     The button is greyed out while no model is selected: then first **Continue** to *Agent &
+     Model*, pick **Claude Code** and model **cloud**, go **Back** and click it.
+     (*Merge with existing* walks through the other steps but replaces the network part with what
+     you pick there; *Replace existing* starts from scratch.)
+  3. In the workspace: tab **Agent's Terminal** (Claude Code), task:
+     *"Run the unit tests with python3 -m unittest, find the bug in pricing.py, fix it, run the
+     tests again and summarize the fix in two sentences."*
+* **Configured by:** the policy travels with the project, in git
+  ([`.kaiden/workspace.json`](../../stack/agent-sandboxes/sample-project/.kaiden/workspace.json)):
   ```json
   {
     "network": {
       "mode": "deny",
       "hosts": ["registry.npmjs.org", "pypi.org", "files.pythonhosted.org"]
-    }
+    },
+    "environment": [
+      {"name": "ANTHROPIC_BASE_URL", "value": "https://llm-gateway.<apps>/anthropic"},
+      {"name": "ANTHROPIC_DEFAULT_HAIKU_MODEL", "value": "cloud"},
+      ...
+    ]
   }
   ```
   `mode: deny` + `hosts` = deny everything except these hosts (Kaiden's *Developer Preset* is the
-  same idea with the common package registries). `mode: allow` is unrestricted (Podman only).
+  same idea: `registry.npmjs.org`, `pypi.python.org`). `environment` sets variables in the sandbox:
+  Kaiden 0.4 opens the network to a custom model URL and injects the key, but doesn't tell Claude
+  Code the URL, so `ANTHROPIC_BASE_URL` is set here (cluster-specific: `./deploy.sh agent-sandboxes
+  kaiden` fills it in; Kaiden ignores empty values). The `cloud` aliases keep Claude Code's
+  background calls on a model the company API knows.
 * **You see:** the agent runs the tests (2 failures), changes `price_in` into `price_out` for the
-  output tokens in `call_cost`, and the tests pass.
+  output tokens in `call_cost`, and the tests pass. The fix is in your folder: on a local gateway
+  the project is bind-mounted, not copied (`git diff` in your IDE).
 
 **A3. Try to leave the sandbox.**
-* **Do:** in the sandbox terminal: `curl -sI https://example.com`, `ls ~/.ssh`, `ls /Users`.
+* **Do:** tab **Shell Terminal** (a plain shell in the same sandbox):
+  `curl -sI https://example.com`, `ls ~/.ssh`, `ls /Users`.
 * **You see:** example.com refused by the sandbox proxy, no `~/.ssh` and no host home directory
-  inside the sandbox.
+  inside the sandbox. `curl -sI https://pypi.org/simple/` works: allowed host, any binary.
 * **Say:** "Kaiden is OpenShell on a laptop. The same runtime, policy language and credential
   injection as Part D on the cluster: what a developer tries locally is what the platform runs."
-* **Honest limits:** Kaiden is a 0.x upstream project (the docs say APIs and the config format
-  may change). The developer can edit `workspace.json` and pick *Unrestricted*: on a laptop, the
-  developer is the policy owner. That's why Parts C and D exist.
+* **Honest limits:** Kaiden is a 0.x upstream project (the config format may change). Its network
+  rules are per host for every binary, not per binary and path as in Part D. And the developer can
+  edit `workspace.json` or pick other settings: on a laptop, the developer is the policy owner.
+  That's why Parts C and D exist.
+* **Bonus:** Kaiden also lists `claude-dev` (gateway `openshift`, Part D). Its *Shell Terminal* is
+  a shell in the cluster sandbox: the developer's UI, the platform team's rules.
 
 ---
 
@@ -401,10 +563,14 @@ unprivileged (no privileged SCC, no added capabilities).
 
 ### Part D before you start
 
-* **CLI:** OpenShell 0.1.9 on the laptop: `brew install ai-openshell/tap/openshell`, or download
-  `openshell-aarch64-apple-darwin.tar.gz` from the
-  [v0.1.9 release](https://github.com/ai-openshell/openshell/releases/tag/v0.1.9), check it against
-  `openshell-checksums-sha256.txt` and put `openshell` on your PATH. `openshell --version`.
+* **CLI:** OpenShell 0.1.9 on the laptop: `./deploy.sh agent-sandboxes openshell-cli` downloads
+  `openshell-aarch64-apple-darwin.tar.gz` (Linux: the musl build) from the
+  [v0.1.9 release](https://github.com/ai-openshell/openshell/releases/tag/v0.1.9), checks it against
+  `openshell-checksums-sha256.txt` and installs the binary in `~/.local/bin` (`OPENSHELL_BIN_DIR` to
+  change that; it warns when the directory isn't on your PATH). `openshell-connect` does this
+  itself when the CLI is missing. Check: `openshell --version`. OpenShell has no Homebrew tap, and
+  upstream's `install.sh` on macOS also installs and starts a local gateway, which this demo doesn't
+  need.
 * **Install (cluster-admin):** `./deploy.sh agent-sandboxes openshell-install`
   1. Agent Sandbox controller v1.0.3 ([`agent-sandbox-v1.0.3.yaml`](../../stack/agent-sandboxes/openshell/agent-sandbox-v1.0.3.yaml),
      vendored from the kubernetes-sigs release): CRD `sandboxes.agents.x-k8s.io`, controller in
@@ -435,11 +601,15 @@ unprivileged (no privileged SCC, no added capabilities).
   `oc get pods -n openshell`.
 * **What happens:**
   1. `openshell profile import -f profile-company-llm.yaml --global`: a **provider profile** for
-     the company LLM API.
+     the company LLM API (on a rerun: `profile update ... company-llm` with the current
+     `resource_version` from `profile export`; updates are optimistically locked).
   2. `openshell provider create --name company-llm --type company-llm --credential ANTHROPIC_AUTH_TOKEN`:
      the key of consumer `sandbox`, stored in the gateway.
   3. `openshell sandbox create --name claude-dev --from <claude-code-sandbox image> --policy policy.yaml
-     --provider company-llm --env ANTHROPIC_BASE_URL=... --upload sample-project:/sandbox/sample-project`.
+     --provider company-llm --env ANTHROPIC_BASE_URL=... --detach`, then, once Ready,
+     `openshell sandbox upload claude-dev sample-project /sandbox`. (Not `create --upload`: in 0.1.9
+     the CLI loses that stream with "h2 protocol error ... broken pipe", although the sandbox is
+     created.)
 * **You see:** sandbox `claude-dev` Ready; in `openshell`, the gateway StatefulSet, a workload pod and
   a supervisor pod.
 * **Configured by:** [`profile-company-llm.yaml`](../../stack/agent-sandboxes/openshell/profile-company-llm.yaml):
@@ -489,18 +659,27 @@ unprivileged (no privileged SCC, no added capabilities).
       endpoints: [{host: registry.npmjs.org, port: 443, protocol: rest, enforcement: enforce, access: read-only}]
       binaries: [{path: /usr/bin/node-22}]                       # npm runs as a Node.js script
     github_readonly:
-      endpoints: [{host: github.com, port: 443, protocol: rest, enforcement: enforce, access: read-only}]
-      binaries: [{path: /usr/libexec/git-core/git-remote-https}] # clone and fetch yes, push no
+      endpoints:
+        - host: github.com
+          port: 443
+          protocol: rest
+          enforcement: enforce
+          rules:                                         # clone and fetch yes, push no
+            - allow: {method: GET,  path: "/**/info/refs*"}
+            - allow: {method: POST, path: "/**/git-upload-pack"}
+      binaries: [{path: /usr/libexec/git-core/git-remote-https}]
   ```
-  `access: read-only` = GET/HEAD/OPTIONS only: `git push` (a POST) is refused even though github.com
-  is allowed. `enforcement` defaults to `audit` (log, don't block): always set `enforce`.
+  `access: read-only` (GET/HEAD/OPTIONS) is right for npm, but not for git: git fetches with a
+  `POST` to `git-upload-pack`, so read-only would refuse a clone too. The two rules allow fetching;
+  a push is a `POST` to `git-receive-pack`, which no rule allows. `enforcement` defaults to `audit`
+  (log, don't block): always set `enforce`.
 
 **D5. Change the policy on a running sandbox.**
 * **Do:** in the sandbox, `pip download --no-deps requests` (refused), then
   `./deploy.sh agent-sandboxes openshell-pypi`, and again.
 * **What happens:** `openshell policy update claude-dev --rule-name pypi --binary /usr/bin/python3.9
-  --add-endpoint pypi.org:443:read-only:rest:enforce --add-endpoint files.pythonhosted.org:443:read-only:rest:enforce --wait`
-  adds a rule to the running sandbox; network rules are live (filesystem and process rules need a
+  --add-endpoint pypi.org:443:read-only:rest:enforce --wait`, and the same for
+  `files.pythonhosted.org` as rule `pypi-files` (`--rule-name` takes one endpoint), adds a rule to the running sandbox; network rules are live (filesystem and process rules need a
   new sandbox). `./deploy.sh agent-sandboxes openshell-reset` puts `policy.yaml` back.
 * **Say:** "The platform team can open one door for one binary for one sandbox, in seconds,
   without restarting the agent. And close it again."
@@ -520,7 +699,7 @@ unprivileged (no privileged SCC, no added capabilities).
 | Agent exfiltrates with `curl` | denied (tool rule) | blocked unless the host is allowed | blocked (curl has no rule) | — |
 | Agent exfiltrates with `python3 urllib` | **not stopped** | blocked unless the host is allowed | blocked (python has no rule, D5 adds one for pip only) | — |
 | Agent reaches another internal route on an allowed IP | not stopped | **not stopped** (one IP for all routes) | blocked (host + path per rule) | — |
-| Agent pushes to GitHub | not stopped | **not stopped** (github.com allowed) | blocked (`read-only`) | — |
+| Agent pushes to GitHub | not stopped | **not stopped** (github.com allowed) | D: blocked (no rule for `git-receive-pack`); A: github.com isn't in the hosts | — |
 | Agent reads secrets in files | Read tool only, `cat` bypasses | what the pod has (no SA token in workspaces) | Landlock: only `/sandbox`, `/tmp` writable, listed paths readable | — |
 | Agent leaks its model key | — | the real key is in `env` | placeholder only | per-consumer key, revocable, quota |
 | Agent burns tokens in a loop | — | — | — | throttle and tokens/min per consumer |

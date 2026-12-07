@@ -35,6 +35,11 @@
 #               openshell-connect | openshell-sandbox | openshell-check | openshell-claude |
 #               openshell-pypi | openshell-reset | openshell-uninstall | test | status | destroy
 #               (stack/agent-sandboxes/agent-sandboxes.sh)
+#   mcp-servers <cmd>  Build an MCP server in Python and in Java (Quarkus), register both in the
+#               OpenShift AI MCP registry (MLflow), call them from the Gen AI playground with a local
+#               model, traces in MLflow (OpenShift AI 3.6): deploy | build | tracing | register |
+#               ask "<question>" [python|java] [qwen|gemma] | prepare | test | status | urls | destroy
+#               (stack/mcp-servers/mcp-servers.sh)
 #   rhdh        Developer Hub: render the catalog, wire tokens, enable the plugins of the running version
 #   sso         Install / update Keycloak (single sign-on) and GitLab on an existing stack
 #   gitlab      Push this repository into GitLab (group ai-platform) and register it with Argo CD
@@ -568,8 +573,17 @@ playground_ogx_instance() {
   [[ -n "$dash" ]] || { warn "OpenShift AI dashboard URL not found (consolelink rhodslink), no playground"; return 0; }
   api="${dash%/}/gen-ai/api/v1"; auth="Authorization: Bearer $(oc whoami -t)"
   status=$(curl -sk --max-time 30 -H "$auth" "${api}/lsd/status?namespace=${PLAYGROUND_NS}" || true)
+  # Tracing on (Gen AI studio's enable_tracing): OGX runs under opentelemetry-instrument and its
+  # traces go to MLflow (workspace ai-tenants); MCP tool calls continue those traces (demo 18).
+  # A playground created without it is replaced (it holds no state worth keeping).
+  if ! grep -qE '"data":[[:space:]]*null' <<<"$status" \
+     && ! oc get ogxserver -n "$PLAYGROUND_NS" -o jsonpath='{.items[*].spec.workload.overrides.command}' 2>/dev/null | grep -q opentelemetry-instrument; then
+    info "playground in ${PLAYGROUND_NS} runs without tracing: recreating it with tracing on"
+    oc delete ogxserver --all -n "$PLAYGROUND_NS" --wait=true --timeout=300s >/dev/null 2>&1 || true
+    status='{"data": null}'
+  fi
   if ! grep -qE '"data":[[:space:]]*null' <<<"$status"; then
-    ok "playground already present in ${PLAYGROUND_NS}"
+    ok "playground already present in ${PLAYGROUND_NS} (tracing on)"
   else
     # leftovers of the 3.4 playground (platform/60-playground) block the install: Gen AI studio
     # creates its own ConfigMap with the same name ("llama-stack-config already exists")
@@ -580,7 +594,7 @@ playground_ogx_instance() {
     [[ -n "$ids" ]] || { warn "MaaS models not visible to Gen AI studio yet: ./deploy.sh playground later"; return 0; }
     body='{"models":['
     for id in $ids; do body+="{\"model_name\":\"${id}\",\"model_source_type\":\"maas\",\"max_tokens\":4096},"; done
-    body="${body%,}]}"
+    body="${body%,}],\"enable_tracing\":true}"
     resp=$(curl -sk --max-time 120 -X POST -H "$auth" -H "Content-Type: application/json" -d "$body" \
              "${api}/lsd/install?namespace=${PLAYGROUND_NS}" || true)
     if grep -q '"name"' <<<"$resp"; then
@@ -2068,9 +2082,10 @@ p_rhdh_plugins() {
 p_rhdh_installed() {  # plugins actually installed by the init container
   local log n
   log=$(oc logs -n rhdh "$(rhdh_pods_newest_first | head -1)" -c install-dynamic-plugins 2>/dev/null || true)
-  # 1.x: "Successfully installed dynamic plugin <pkg>", 2.1: "==> Installed <pkg>"
-  n=$(grep -cE "Successfully installed dynamic plugin|==> Installed " <<<"$log" || true)
-  echo "${n} plugins installed; $(grep -oE '(Successfully installed dynamic plugin|==> Installed) [^ ]*(tekton|argo|http-request|topology|kserve|ai-catalog|scorecard)[^ ]*' <<<"$log" | sed 's#.*/##; s#@sha256:[0-9a-f]*##; s#!.*##' | tr '\n' ' ')"
+  # 1.x: "Successfully installed dynamic plugin <pkg>", 2.1: "==> Installed <pkg>"; after a pod
+  # restart (plugins kept in the volume): "==> oci://...!<name>: already installed, skipping"
+  n=$(grep -cE "Successfully installed dynamic plugin|==> Installed |: already installed, skipping" <<<"$log" || true)
+  echo "${n} plugins installed; $(grep -oE '(Successfully installed dynamic plugin|==> Installed|==>) [^ ]*(tekton|argo|http-request|topology|kserve|ai-catalog|scorecard)[^ ]*' <<<"$log" | sed 's#.*/##; s#@sha256:[0-9a-f]*##; s#!.*##; s#:$##' | sort -u | tr '\n' ' ')"
   [[ "$n" -gt 0 ]]
 }
 p_rhdh_auth() {
@@ -2172,16 +2187,42 @@ p_coffee_menu() {
   grep -q '"source":"live"' <<<"$out" && { echo "menu $(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' <<<"$out") live"; return 0; }
   echo "menu not live: ${out:0:100}"; return 2
 }
+# 3.5+: the playground as Gen AI studio sees it (its BFF), and one chat through it
+p_playground_status() {
+  local dash out; dash=$(oc get consolelink rhodslink -o jsonpath='{.spec.href}' 2>/dev/null | sed 's#/$##')
+  out=$(curl -sk --max-time 30 -H "Authorization: Bearer $(oc whoami -t)" "${dash}/gen-ai/api/v1/lsd/status?namespace=${PLAYGROUND_NS}" || true)
+  grep -q '"phase": *"Ready"' <<<"$out" && { echo "Ready"; return 0; }
+  echo "not ready: ${out:0:120} (./deploy.sh playground)"; return 1
+}
+p_playground_chat() {
+  local dash out; dash=$(oc get consolelink rhodslink -o jsonpath='{.spec.href}' 2>/dev/null | sed 's#/$##')
+  out=$(curl -sk --max-time 120 -X POST -H "Authorization: Bearer $(oc whoami -t)" -H 'Content-Type: application/json' \
+    "${dash}/gen-ai/api/v1/lsd/responses?namespace=${PLAYGROUND_NS}" \
+    -d '{"input":"Say hello in five words.","model":"genai-bff-proxy/publishers/maas-models/models/gemma-3-270m-it","model_source_type":"maas","subscription":"small-models-free","stream":false,"max_output_tokens":30}' || true)
+  grep -q '"status": *"completed"' <<<"$out" && { echo "answer received"; return 0; }
+  echo "no answer: ${out:0:160}"; return 1
+}
+
+# The CPU models serve one request at a time: when another demo keeps them busy, a call can time
+# out empty. One retry before calling it a failure.
 p_rag_ask() {
-  local out; out=$(curl -sk --max-time 240 -X POST "$1/api/ask" -H 'Content-Type: application/json' \
-    -d '{"question":"What does the model router do?","model":"qwen"}' || true)
+  local out try
+  for try in 1 2; do
+    out=$(curl -sk --max-time 240 -X POST "$1/api/ask" -H 'Content-Type: application/json' \
+      -d '{"question":"What does the model router do?","model":"qwen"}' || true)
+    grep -q '"answer":"[^"]' <<<"$out" && break
+  done
   grep -q '"answer":"[^"]' <<<"$out" && { echo "answer received ($(sed -n 's/.*"generationMs":\([0-9]*\).*/\1/p' <<<"$out") ms)"; return 0; }
   echo "no answer: ${out:0:120}"; return 1
 }
 p_coffee_order() {
   local q id o
-  q=$(curl -sk --max-time 240 -X POST "$1/api/interpret" -H 'Content-Type: application/json' -d '{"text":"One cappuccino, please."}' || true)
-  id=$(sed -n 's/.*"quote":{"id":"\([^"]*\)".*/\1/p' <<<"$q")
+  local try
+  for try in 1 2; do
+    q=$(curl -sk --max-time 240 -X POST "$1/api/interpret" -H 'Content-Type: application/json' -d '{"text":"One cappuccino, please."}' || true)
+    id=$(sed -n 's/.*"quote":{"id":"\([^"]*\)".*/\1/p' <<<"$q")
+    [[ -n "$id" ]] && break
+  done
   [[ -n "$id" ]] || { echo "no quote: ${q:0:120}"; return 1; }
   o=$(curl -sk --max-time 30 -X POST "$1/api/orders" -H 'Content-Type: application/json' -d "{\"quoteId\":\"${id}\"}" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
   [[ -n "$o" ]] || { echo "order not placed"; return 1; }
@@ -2221,8 +2262,13 @@ validate() {
     v_check models  "qwen answers through MaaS"                p_maas_call qwen3-0-6b
     v_check models  "gemma answers through MaaS"               p_maas_call gemma-3-270m-it
   fi
-  v_check playground "LlamaStackDistribution ai-tenants"      p_phase "$PLAYGROUND_NS" llamastackdistribution/lsd-genai-playground Ready
-  v_check playground "MaaS key for the playground"            p_secret_keys "$PLAYGROUND_NS" lsd-maas-api-keys VLLM_API_TOKEN_1 VLLM_API_TOKEN_2
+  if [[ "$RHOAI_VERSION" == "3.4" ]]; then
+    v_check playground "LlamaStackDistribution ai-tenants"      p_phase "$PLAYGROUND_NS" llamastackdistribution/lsd-genai-playground Ready
+    v_check playground "MaaS key for the playground"            p_secret_keys "$PLAYGROUND_NS" lsd-maas-api-keys VLLM_API_TOKEN_1 VLLM_API_TOKEN_2
+  else
+    v_check playground "Gen AI studio playground ai-tenants"    p_playground_status
+    v_check playground "playground answers (gemma, via MaaS)"   p_playground_chat
+  fi
 
   v_check tracing   "Tempo"                                    p_cond tracing-system tempomonolithic/platform Ready
   v_check tracing   "OpenTelemetry collector"                  p_deploy tracing-system otel-collector
@@ -2654,6 +2700,7 @@ CMD=$1; shift
 [[ "$CMD" == "ai-gateways" ]] && exec "${ROOT_DIR}/stack/ai-gateways/ai-gateways.sh" "$@"
 [[ "$CMD" == "agentops" ]] && exec "${ROOT_DIR}/stack/agentops/agentops.sh" "$@"
 [[ "$CMD" == "agent-sandboxes" ]] && exec "${ROOT_DIR}/stack/agent-sandboxes/agent-sandboxes.sh" "$@"
+[[ "$CMD" == "mcp-servers" ]] && exec "${ROOT_DIR}/stack/mcp-servers/mcp-servers.sh" "$@"
 POSITIONAL=()
 while [[ $# -gt 0 ]]; do
   case $1 in

@@ -1,0 +1,27 @@
+# Praxis calls the vLLM model servers directly (qwen3-0-6b / gemma-3-270m-it workload services,
+# port 8000), next to MaaS. OpenShift AI 3.6 puts a NetworkPolicy on every LLMInferenceService that
+# only admits monitoring, the OpenShift ingress gateways and its own namespace: without this policy
+# Praxis gets "Upstream connection timed out" (504). NetworkPolicies add up, so this one only opens
+# port 8000 of the models to namespace ai-gateways.
+# NOT in the kustomization on purpose: ai-gateways.sh applies it only when the platform already
+# isolates the model pods (3.6). On 3.4 no policy selects them, and this one alone would ISOLATE
+# them: everything except ai-gateways, the MaaS gateway included, would be cut off.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ai-gateways-to-models
+  namespace: maas-models
+  labels:
+    app.kubernetes.io/part-of: ai-gateways-demo
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: llminferenceservice
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ai-gateways
+      ports:
+        - {port: 8000, protocol: TCP}

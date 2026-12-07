@@ -27,7 +27,7 @@ metadata:
     (MCP_TOKEN in rhdh/rhdh-secrets) or OAuth through the agent-friendly CLI.
   tags: [mcp, ai, developer-hub]
   links:
-    - {url: "https://backstage-developer-hub-rhdh.apps.ocp.tjr4g.sandbox2138.opentlc.com/api/mcp-actions/v1/backstage", title: MCP endpoint (all tools)}
+    - {url: "https://backstage-developer-hub-rhdh.apps.ocp.tdkpq.sandbox879.opentlc.com/api/mcp-actions/v1/backstage", title: MCP endpoint (all tools)}
 spec:
   type: mcp-server
   lifecycle: experimental
@@ -35,7 +35,7 @@ spec:
   system: ai-tooling
   remotes:
     - type: streamable-http
-      url: https://backstage-developer-hub-rhdh.apps.ocp.tjr4g.sandbox2138.opentlc.com/api/mcp-actions/v1/backstage
+      url: https://backstage-developer-hub-rhdh.apps.ocp.tdkpq.sandbox879.opentlc.com/api/mcp-actions/v1/backstage
 ---
 apiVersion: backstage.io/v1alpha1
 kind: API
@@ -53,7 +53,7 @@ spec:
   system: ai-tooling
   remotes:
     - type: streamable-http
-      url: https://backstage-developer-hub-rhdh.apps.ocp.tjr4g.sandbox2138.opentlc.com/api/mcp-actions/v1/lightspeed
+      url: https://backstage-developer-hub-rhdh.apps.ocp.tdkpq.sandbox879.opentlc.com/api/mcp-actions/v1/lightspeed
 ---
 apiVersion: backstage.io/v1alpha1
 kind: API
@@ -65,7 +65,7 @@ metadata:
     catalog overview and relations, CI/CD and runtime status per component.
   tags: [mcp, ai, openshift-ai]
   annotations:
-    backstage.io/source-location: url:https://gitlab-gitlab.apps.ocp.tjr4g.sandbox2138.opentlc.com/ai-platform/platform/-/tree/main/stack/lightspeed/mcp-server/
+    backstage.io/source-location: url:https://gitlab-gitlab.apps.ocp.tdkpq.sandbox879.opentlc.com/ai-platform/platform/-/tree/main/stack/lightspeed/mcp-server/
 spec:
   type: mcp-server
   lifecycle: experimental
@@ -86,7 +86,7 @@ metadata:
     Developer Hub CLI (rhdh-cli / backstage-cli actions) or the Developer Hub MCP server.
   tags: [skill, catalog, agent-ready]
   annotations:
-    backstage.io/source-location: url:https://gitlab-gitlab.apps.ocp.tjr4g.sandbox2138.opentlc.com/ai-platform/platform/-/tree/main/stack/developer-hub/
+    backstage.io/source-location: url:https://gitlab-gitlab.apps.ocp.tdkpq.sandbox879.opentlc.com/ai-platform/platform/-/tree/main/stack/developer-hub/
 spec:
   type: skill
   lifecycle: experimental

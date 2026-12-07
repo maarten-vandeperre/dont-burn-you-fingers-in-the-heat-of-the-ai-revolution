@@ -1,0 +1,42 @@
+# Binary Docker builds: mcp-servers.sh uploads ../python and ../java (oc start-build --from-dir).
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: coffee-stock-mcp-python
+  namespace: coffee-mcp
+---
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: coffee-stock-mcp-java
+  namespace: coffee-mcp
+---
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: coffee-stock-mcp-python
+  namespace: coffee-mcp
+spec:
+  source: {type: Binary}
+  strategy:
+    type: Docker
+    dockerStrategy: {dockerfilePath: Containerfile}
+  output:
+    to: {kind: ImageStreamTag, name: "coffee-stock-mcp-python:latest"}
+  resources:
+    limits: {memory: 1Gi}
+---
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: coffee-stock-mcp-java
+  namespace: coffee-mcp
+spec:
+  source: {type: Binary}
+  strategy:
+    type: Docker
+    dockerStrategy: {dockerfilePath: Containerfile}
+  output:
+    to: {kind: ImageStreamTag, name: "coffee-stock-mcp-java:latest"}
+  resources:
+    limits: {memory: 3Gi}

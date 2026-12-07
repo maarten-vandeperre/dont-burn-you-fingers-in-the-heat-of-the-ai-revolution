@@ -40,6 +40,17 @@ spec:
         credentials:
           authorizationHeader:
             prefix: Bearer
+      # ... and the Anthropic way, "x-api-key: <key>": Anthropic SDKs, Kaiden's Claude provider
+      # and Claude Code with ANTHROPIC_API_KEY (demo 17). The HTTPRoute drops the header after auth.
+      api-key-header:
+        apiKey:
+          allNamespaces: true
+          selector:
+            matchLabels:
+              llm-gateway/consumer: "true"
+        credentials:
+          customHeader:
+            name: x-api-key
     response:
       success:
         # Injected into the request towards Praxis, overwriting whatever the client sent:

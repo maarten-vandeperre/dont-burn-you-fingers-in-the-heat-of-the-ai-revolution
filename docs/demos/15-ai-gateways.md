@@ -306,7 +306,9 @@ a weak tool caller anyway. Try your real client and a capable model before you p
 `/anthropic` endpoint of the Part F LLM API (Praxis listener `api-anthropic`). It needed three
 fields dropped at the gateway (`thinking`, `output_config`, `context_management`), three client
 settings, and a Lua filter on the llm-gateway, because Praxis 0.9 refuses every tool result marked
-`is_error` (any failing command). See demo 17, B2.
+`is_error` (any failing command). See demo 17, B2. For Anthropic SDKs and Kaiden, the endpoint
+also accepts the key as `x-api-key` and answers `GET /anthropic/v1/models` (Anthropic format:
+`cloud`, `smart`, `fast`, a `static_response` in Praxis).
 
 **A3. Tokens and time to first token, per model.**
 * **Do:** `./deploy.sh ai-gateways metrics` (Praxis section), or in the console **Observe > Metrics**:
@@ -1447,6 +1449,9 @@ two headers the Connectivity Link `AuthPolicy` writes on every request (`x-consu
         api-key-bearer:                              # the same keys as "Bearer <key>": what OpenAI SDKs,
           apiKey: {allNamespaces: true, selector: …} # LangChain and LiteLLM send (demo 16's agent and judge)
           credentials: {authorizationHeader: {prefix: Bearer}}
+        api-key-header:                              # ... and as "x-api-key: <key>": Anthropic SDKs,
+          apiKey: {allNamespaces: true, selector: …} # Kaiden's Claude provider (demo 17)
+          credentials: {customHeader: {name: x-api-key}}
       response:
         success:
           headers:                                   # set on the request towards Praxis

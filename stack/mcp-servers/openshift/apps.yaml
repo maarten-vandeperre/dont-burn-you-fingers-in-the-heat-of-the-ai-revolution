@@ -1,0 +1,78 @@
+# The two MCP servers. Same tools, same data; only the language differs. Both send their spans to
+# the demo's trace collector (collector.yaml), which forwards them to MLflow and Tempo.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coffee-stock-mcp-python
+  namespace: coffee-mcp
+  labels: {app: coffee-stock-mcp-python, app.kubernetes.io/part-of: coffee-mcp-demo}
+  annotations:
+    image.openshift.io/triggers: '[{"from":{"kind":"ImageStreamTag","name":"coffee-stock-mcp-python:latest"},"fieldPath":"spec.template.spec.containers[?(@.name==\"server\")].image"}]'
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: coffee-stock-mcp-python}}
+  template:
+    metadata:
+      labels: {app: coffee-stock-mcp-python, app.kubernetes.io/part-of: coffee-mcp-demo}
+    spec:
+      containers:
+        - name: server
+          image: coffee-stock-mcp-python:latest
+          ports: [{name: http, containerPort: 8080}]
+          env:
+            - {name: OTEL_SERVICE_NAME, value: coffee-stock-mcp-python}
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://mcp-traces-collector.coffee-mcp.svc.cluster.local:4318"}
+          readinessProbe:
+            httpGet: {path: /health, port: 8080}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: coffee-stock-mcp-python
+  namespace: coffee-mcp
+  labels: {app: coffee-stock-mcp-python}
+spec:
+  selector: {app: coffee-stock-mcp-python}
+  ports: [{name: http, port: 8080, targetPort: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coffee-stock-mcp-java
+  namespace: coffee-mcp
+  labels: {app: coffee-stock-mcp-java, app.kubernetes.io/part-of: coffee-mcp-demo}
+  annotations:
+    image.openshift.io/triggers: '[{"from":{"kind":"ImageStreamTag","name":"coffee-stock-mcp-java:latest"},"fieldPath":"spec.template.spec.containers[?(@.name==\"server\")].image"}]'
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: coffee-stock-mcp-java}}
+  template:
+    metadata:
+      labels: {app: coffee-stock-mcp-java, app.kubernetes.io/part-of: coffee-mcp-demo}
+    spec:
+      containers:
+        - name: server
+          image: coffee-stock-mcp-java:latest
+          ports: [{name: http, containerPort: 8080}]
+          env:
+            - {name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, value: "http://mcp-traces-collector.coffee-mcp.svc.cluster.local:4317"}
+          readinessProbe:
+            httpGet: {path: /q/health/ready, port: 8080}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 256Mi}
+            limits: {cpu: "1", memory: 768Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: coffee-stock-mcp-java
+  namespace: coffee-mcp
+  labels: {app: coffee-stock-mcp-java}
+spec:
+  selector: {app: coffee-stock-mcp-java}
+  ports: [{name: http, port: 8080, targetPort: 8080}]

@@ -36,7 +36,12 @@ network_policies:
         port: 443
         protocol: rest
         enforcement: enforce
-        access: read-only                              # clone and fetch yes, push no
+        # clone and fetch yes, push no. Not "access: read-only": git's smart HTTP fetches with
+        # a POST to git-upload-pack, so read-only (GET/HEAD/OPTIONS) would refuse a clone too.
+        # Push is a POST to git-receive-pack: no rule, refused. (Same rules as upstream's tests.)
+        rules:
+          - allow: {method: GET,  path: "/**/info/refs*"}
+          - allow: {method: POST, path: "/**/git-upload-pack"}
     binaries:
       - {path: /usr/libexec/git-core/git-remote-http}
       - {path: /usr/libexec/git-core/git-remote-https}

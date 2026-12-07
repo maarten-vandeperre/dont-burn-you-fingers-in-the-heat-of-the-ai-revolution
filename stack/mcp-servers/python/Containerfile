@@ -1,0 +1,9 @@
+# coffee-stock MCP server (Python). Built on OpenShift by stack/mcp-servers/mcp-servers.sh (binary
+# build of this folder); locally: podman build -t coffee-stock-mcp-python .
+FROM registry.access.redhat.com/ubi9/python-312
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY server.py .
+ENV PORT=8080 PYTHONUNBUFFERED=1
+EXPOSE 8080
+CMD ["python", "server.py"]

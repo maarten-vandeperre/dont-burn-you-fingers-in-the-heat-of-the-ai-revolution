@@ -1,0 +1,5 @@
+mcp==1.30.0
+uvicorn==0.55.0
+opentelemetry-sdk==1.45.3
+opentelemetry-exporter-otlp-proto-http==1.45.3
+opentelemetry-instrumentation-asgi==0.66b3

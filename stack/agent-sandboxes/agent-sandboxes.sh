@@ -19,6 +19,8 @@
 #
 #   ./deploy.sh agent-sandboxes openshell-install     Part D, CLUSTER-ADMIN: Agent Sandbox controller
 #                                                     (CRD) + OpenShell gateway (Helm, namespace openshell)
+#   ./deploy.sh agent-sandboxes openshell-cli         the openshell CLI 0.1.9 on this laptop (release
+#                                                     archive, checksum-verified, into ~/.local/bin)
 #   ./deploy.sh agent-sandboxes openshell-connect     register the gateway in the local openshell CLI
 #                                                     (mTLS client certificate from the cluster)
 #   ./deploy.sh agent-sandboxes openshell-sandbox     credential profile + provider, sandbox "claude-dev"
@@ -31,7 +33,7 @@
 #   ./deploy.sh agent-sandboxes test | status | destroy
 #
 # Needs: ./deploy.sh ai-gateways deploy (demo 15, the LLM API) with an OpenAI key, Dev Spaces
-# (./deploy.sh stack). Part D: helm, and the openshell CLI 0.1.9 on the laptop.
+# (./deploy.sh stack). Part D: helm, and the openshell CLI 0.1.9 on the laptop (openshell-cli).
 # Demo guide: docs/demos/17-agent-sandboxes.md
 # =============================================================================
 set -Eeuo pipefail
@@ -43,6 +45,10 @@ GW_DIR="${ROOT_DIR}/stack/ai-gateways"
 NS="agent-sandboxes"
 OS_NS="openshell"
 OS_VERSION="0.1.9"                 # OpenShell chart, gateway and CLI
+# Every openshell call of this script goes to the cluster gateway, whatever the active gateway is
+# (Kaiden's local gateway stays the default for the developer, see openshell-connect).
+export OPENSHELL_GATEWAY="${OPENSHELL_GATEWAY:-openshift}"
+USER_PATH="$PATH"; PATH="${OPENSHELL_BIN_DIR:-$HOME/.local/bin}:${PATH}"   # where openshell-cli installs the CLI
 AGENT_SANDBOX_VERSION="v1.0.3"     # what OpenShell 0.1.9's own e2e tests install
 SANDBOX="claude-dev"
 REGISTRY="image-registry.openshift-image-registry.svc:5000"
@@ -82,6 +88,21 @@ ensure_key() {  # ensure_key <consumer>: a gold-tier key (gpt-4o-mini behind ali
 }
 image() { echo "${REGISTRY}/${NS}/$1:latest"; }
 
+# demo 15's OpenAI key (Secret ai-gateways/praxis-openai-key) is set AND accepted by OpenAI
+# (an expired or revoked key answers 401 "token_invalidated"). Checked once per run.
+OPENAI_KEY_STATE=""
+openai_key_works() {
+  if [[ -z "$OPENAI_KEY_STATE" ]]; then
+    local k code
+    k=$(oc get secret praxis-openai-key -n ai-gateways -o jsonpath='{.data.OPENAI_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)
+    if [[ -z "$k" || "$k" == not-set ]]; then OPENAI_KEY_STATE=missing
+    else
+      code=$(curl -s -o /dev/null -m 15 -w '%{http_code}' https://api.openai.com/v1/models -H "Authorization: Bearer ${k}" || true)
+      [[ "$code" == 200 ]] && OPENAI_KEY_STATE=ok || OPENAI_KEY_STATE="rejected (HTTP ${code})"
+    fi
+  fi
+  [[ "$OPENAI_KEY_STATE" == ok ]]
+}
 # ----------------------------------------------------------------------------- deploy
 llm_api() {
   step "The company LLM API, Anthropic endpoint (demo 15 + this demo's additions)"
@@ -95,13 +116,19 @@ llm_api() {
   wait_until 120 "the /anthropic endpoint" anthropic_ok sandbox || true
   code=$(curl -s -o /dev/null -w '%{http_code}' "${base}/v1/messages" -H 'content-type: application/json' -d '{}')
   [[ "$code" == 401 ]] && ok "${base}  (no key: 401)" || warn "${base} without a key: ${code} (expected 401)"
-  anthropic_ok sandbox && ok "consumer 'sandbox' (gold) gets an answer from model 'cloud'" \
-    || warn "no answer from model 'cloud': OpenAI key? ./deploy.sh ai-gateways openai-key"
+  anthropic_ok sandbox && ok "consumer 'sandbox' (gold) gets an answer from model '$(check_model)'" \
+    || warn "no answer from model '$(check_model)': OpenAI key? ./deploy.sh ai-gateways openai-key"
+  openai_key_works || warn "OpenAI key of demo 15 ${OPENAI_KEY_STATE}: Claude Code needs model 'cloud' (./deploy.sh ai-gateways openai-key)"
+}
+# The coding agents use model "cloud" (gpt-4o-mini via demo 15's OpenAI key). The checks of the LLM
+# API itself fall back to the local "smart" (Qwen on OpenShift AI) when demo 15 has no OpenAI key.
+check_model() {
+  openai_key_works && echo cloud || echo smart
 }
 anthropic_ok() {  # anthropic_ok <consumer>: one Anthropic Messages call with that consumer's key
-  local r; r=$(curl -s -m 60 "$(llm_base)/v1/messages" -H "Authorization: Bearer $(key_of "$1")" \
+  local r; r=$(curl -s -m 120 "$(llm_base)/v1/messages" -H "Authorization: Bearer $(key_of "$1")" \
     -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' \
-    -d '{"model":"cloud","max_tokens":20,"messages":[{"role":"user","content":"Say OK"}]}' || true)
+    -d "{\"model\":\"$(check_model)\",\"max_tokens\":20,\"messages\":[{\"role\":\"user\",\"content\":\"Say OK\"}]}" || true)
   grep -q '"type":"message"' <<<"$r"
 }
 
@@ -170,20 +197,55 @@ EOF2
 }
 pod_done() { local p; p=$(oc get pod "$2" -n "$1" -o jsonpath='{.status.phase}'); [[ "$p" == Succeeded || "$p" == Failed ]]; }
 
+# The sample project's Kaiden workspace config. Kaiden 0.4 gives Claude Code the key (as an
+# OpenShell provider) and opens the network to the provider's host, but does not pass a custom
+# base URL into the sandbox: ANTHROPIC_BASE_URL goes in via "environment". Cluster-specific, so
+# the committed file has it empty (Kaiden drops empty values) and this fills it in.
+kaiden_workspace_config() {
+  local f="${AS_DIR}/sample-project/.kaiden/workspace.json"
+  mkdir -p "$(dirname "$f")"
+  cat > "$f" <<JSON
+{
+  "network": {
+    "mode": "deny",
+    "hosts": ["registry.npmjs.org", "pypi.org", "files.pythonhosted.org"]
+  },
+  "environment": [
+    {"name": "ANTHROPIC_BASE_URL", "value": "${1}"},
+    {"name": "ANTHROPIC_DEFAULT_HAIKU_MODEL", "value": "cloud"},
+    {"name": "ANTHROPIC_DEFAULT_SONNET_MODEL", "value": "cloud"},
+    {"name": "ANTHROPIC_DEFAULT_OPUS_MODEL", "value": "cloud"},
+    {"name": "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "value": "16000"},
+    {"name": "DISABLE_PROMPT_CACHING", "value": "1"},
+    {"name": "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "value": "1"}
+  ]
+}
+JSON
+}
+
 kaiden() {
   step "Laptop: Kaiden (or Claude Code itself) on the company LLM API"
+  if [[ "$(uname -s)" == "Darwin" ]] && ! compgen -G "/Applications/[Kk]aiden*.app" >/dev/null \
+     && ! compgen -G "${HOME}/Applications/[Kk]aiden*.app" >/dev/null; then
+    warn "Kaiden Desktop not found. Install it: brew tap openkaiden/kaiden && brew trust --cask openkaiden/kaiden/kaiden && brew install --cask kaiden"
+  fi
   local k; k=$(ensure_key laptop)
-  info "Consumer 'laptop' (gold). Kaiden: Models > LLM Providers > Claude, custom base URL:"
+  info "Consumer 'laptop' (gold). Kaiden: Settings (gear, bottom left) > AI tools > Models > LLM Providers > Claude:"
   echo
   echo "    Base URL : $(llm_base)"
   echo "    API key  : ${k:0:12}...   (full key: oc get secret llm-key-laptop -n ai-gateways -o jsonpath='{.data.api_key}' | base64 -d)"
-  echo "    Model    : cloud           (alias of gpt-4o-mini; 'smart' = in-cluster Qwen)"
+  echo "    Models   : cloud (gpt-4o-mini, gold tier), smart (in-cluster Qwen), fast (in-cluster Gemma)"
+  echo
+  kaiden_workspace_config "$(llm_base)"
+  ok "stack/agent-sandboxes/sample-project/.kaiden/workspace.json: ANTHROPIC_BASE_URL=$(llm_base)"
+  info "Kaiden: Settings > OpenShell > Gateways needs a local gateway (kaiden-local); then"
+  info "        Workspaces > Create Workspace, gateway kaiden-local, folder stack/agent-sandboxes/sample-project,"
+  info "        'Start workspace as-is' (the config above), Claude, model cloud"
   echo
   info "Claude Code directly, in a terminal (the same settings the images bake in):"
   echo "    export ANTHROPIC_BASE_URL=$(llm_base) ANTHROPIC_AUTH_TOKEN=<key> ANTHROPIC_MODEL=cloud \\"
   echo "      ANTHROPIC_DEFAULT_HAIKU_MODEL=cloud ANTHROPIC_DEFAULT_SONNET_MODEL=cloud ANTHROPIC_DEFAULT_OPUS_MODEL=cloud \\"
   echo "      CLAUDE_CODE_MAX_CONTEXT_TOKENS=128000 CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 DISABLE_PROMPT_CACHING=1"
-  info "Kaiden: open folder stack/agent-sandboxes/sample-project (network policy in .kaiden/workspace.json)"
 }
 
 # ----------------------------------------------------------------------------- Part C: Dev Spaces
@@ -199,7 +261,17 @@ render() { sed -e "s#__NS__#$1#g" -e "s#__LLM_HOST__#$(llm_host)#g" -e "s#__LLM_
 devspaces() {
   local user ns k; user=$(ds_user "${1:-}"); ns=$(ds_ns "$user")
   step "Dev Spaces: Claude Code workspace for ${user} (namespace ${ns})"
-  oc get ns "$ns" >/dev/null 2>&1 || die "namespace ${ns} not found: open Dev Spaces once as ${user} (it creates it)"
+  if ! oc get ns "$ns" >/dev/null 2>&1; then
+    # Dev Spaces creates <user>-devspaces on the user's first dashboard visit; it also adopts a
+    # namespace provisioned in advance with these labels + the username annotation (documented
+    # "pre-provisioned namespaces"), so a demo doesn't need that first manual sign-in.
+    oc create namespace "$ns" >/dev/null
+    oc label namespace "$ns" app.kubernetes.io/part-of=che.eclipse.org \
+      app.kubernetes.io/component=workspaces-namespace --overwrite >/dev/null
+    oc annotate namespace "$ns" che.eclipse.org/username="$user" --overwrite >/dev/null
+    oc adm policy add-role-to-user admin "$user" -n "$ns" >/dev/null 2>&1 || true
+    ok "namespace ${ns} provisioned for Dev Spaces user ${user}"
+  fi
   k=$(ensure_key "devspaces-${user}")
   # Automount: every workspace in this namespace gets ANTHROPIC_AUTH_TOKEN as an environment
   # variable, without it ever being in a devfile or a git repository.
@@ -259,10 +331,50 @@ devspaces_fence() {
 # ----------------------------------------------------------------------------- Part D: OpenShell
 os_config_dir() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/openshell"; }
 os_route() { echo "openshell.$(apps_domain)"; }
+os_bin_dir() { echo "${OPENSHELL_BIN_DIR:-$HOME/.local/bin}"; }
+os_cli_version() { openshell --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1; }
+
+# The openshell CLI, pinned to the chart's version. There is no Homebrew tap for it, and upstream's
+# install.sh on macOS installs a Homebrew formula plus a local gateway service: more than this demo
+# needs. So: the release archive, checked against the release's checksum file, binary only.
+openshell_cli_install() {
+  local target
+  case "$(uname -s):$(uname -m)" in
+    Darwin:arm64)                target=aarch64-apple-darwin ;;
+    Linux:x86_64)                target=x86_64-unknown-linux-musl ;;
+    Linux:aarch64|Linux:arm64)   target=aarch64-unknown-linux-musl ;;
+    *) die "no openshell ${OS_VERSION} CLI build for $(uname -s) $(uname -m) (Intel Macs aren't supported upstream)" ;;
+  esac
+  local base="https://github.com/ai-openshell/openshell/releases/download/v${OS_VERSION}"
+  local asset="openshell-${target}.tar.gz" bin; bin=$(os_bin_dir)
+  local tmp; tmp=$(mktemp -d)
+  step "openshell CLI ${OS_VERSION} (${asset}) -> ${bin}"
+  curl -fsSL -o "${tmp}/${asset}" "${base}/${asset}" || { rm -rf "$tmp"; die "download failed: ${base}/${asset}"; }
+  curl -fsSL -o "${tmp}/sums.txt" "${base}/openshell-checksums-sha256.txt" || { rm -rf "$tmp"; die "download failed: checksums"; }
+  local want got
+  want=$(awk -v a="$asset" '$2==a {print $1}' "${tmp}/sums.txt")
+  got=$( (command -v sha256sum >/dev/null && sha256sum "${tmp}/${asset}" || shasum -a 256 "${tmp}/${asset}") | awk '{print $1}')
+  [[ -n "$want" && "$want" == "$got" ]] || { rm -rf "$tmp"; die "checksum mismatch for ${asset} (want ${want:-none}, got ${got})"; }
+  ok "sha256 ${got:0:16}... matches the release"
+  tar -xzf "${tmp}/${asset}" -C "$tmp"
+  local f; f=$(find "$tmp" -type f -name openshell -perm -u+x | head -1)
+  [[ -n "$f" ]] || { rm -rf "$tmp"; die "no openshell binary in ${asset}"; }
+  mkdir -p "$bin"
+  install -m 0755 "$f" "${bin}/openshell"
+  [[ "$(uname -s)" == "Darwin" ]] && xattr -d com.apple.quarantine "${bin}/openshell" 2>/dev/null || true
+  rm -rf "$tmp"
+  ok "$("${bin}/openshell" --version 2>&1 | head -1) installed: ${bin}/openshell"
+  case ":${USER_PATH}:" in
+    *":${bin}:"*) ;;
+    *) warn "${bin} is not on your PATH: echo 'export PATH=\"${bin}:\$PATH\"' >> ~/.zshrc" ;;
+  esac
+}
+
+# Make sure the CLI is there (installed into $(os_bin_dir) when it isn't).
 openshell_cli() {
-  command -v openshell >/dev/null || die "the openshell CLI is not installed. Install ${OS_VERSION} yourself, e.g.
-      brew install ai-openshell/tap/openshell   or the release archive from
-      https://github.com/ai-openshell/openshell/releases/tag/v${OS_VERSION} (openshell-aarch64-apple-darwin.tar.gz)"
+  command -v openshell >/dev/null || openshell_cli_install
+  local v; v=$(os_cli_version)
+  [[ "$v" == "$OS_VERSION" ]] || warn "openshell CLI ${v:-unknown} on PATH, the gateway runs ${OS_VERSION}: ./deploy.sh agent-sandboxes openshell-cli"
 }
 
 openshell_install() {
@@ -304,7 +416,14 @@ openshell_connect() {
   "gateway_port": 443
 }
 EOF
-  openshell gateway select openshift >/dev/null 2>&1 || printf '%s' openshift > "$(os_config_dir)/active_gateway"
+  # Active gateway: only when there is none yet. Kaiden creates its workspaces on the active
+  # gateway by default; taking it over would move Part A (the laptop) onto the cluster.
+  local active; active=$(cat "$(os_config_dir)/active_gateway" 2>/dev/null || true)
+  if [[ -z "$active" || ! -f "$(os_config_dir)/gateways/${active}/metadata.json" ]]; then
+    printf '%s' openshift > "$(os_config_dir)/active_gateway"
+  elif [[ "$active" != "openshift" ]]; then
+    info "active gateway stays '${active}' (Kaiden's default); this script uses OPENSHELL_GATEWAY=openshift"
+  fi
   ok "gateway 'openshift' -> https://${host} (client certificate in ${dir}/mtls)"
   local code; code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' "https://${host}/" || true)
   info "without the client certificate: curl -> ${code:-000} (000 = refused in the TLS handshake)"
@@ -316,8 +435,14 @@ openshell_sandbox() {
   step "Credential profile 'company-llm' + provider (the LLM API key, as a placeholder)"
   local tmp; tmp=$(mktemp -d)
   sed "s#__LLM_HOST__#$(llm_host)#g" "${AS_DIR}/openshell/profile-company-llm.yaml" > "${tmp}/company-llm.yaml"
-  openshell profile import -f "${tmp}/company-llm.yaml" --global >/dev/null 2>&1 \
-    || openshell profile update -f "${tmp}/company-llm.yaml" --global >/dev/null
+  local rv; rv=$(openshell profile export company-llm --global 2>/dev/null | awk '/^resource_version:/ {print $2}')
+  if [[ -z "$rv" ]]; then
+    openshell profile import -f "${tmp}/company-llm.yaml" --global >/dev/null
+  else
+    # an update has to name the version it replaces (optimistic locking)
+    echo "resource_version: ${rv}" >> "${tmp}/company-llm.yaml"
+    openshell profile update -f "${tmp}/company-llm.yaml" --global company-llm >/dev/null
+  fi
   ok "profile company-llm: Authorization on $(llm_host):443/anthropic/** for ${CLAUDE_BIN##*/} only"
   if ! openshell provider get company-llm >/dev/null 2>&1; then
     ANTHROPIC_AUTH_TOKEN="$(ensure_key sandbox)" openshell provider create --name company-llm --type company-llm \
@@ -329,11 +454,19 @@ openshell_sandbox() {
   if openshell sandbox get "$SANDBOX" >/dev/null 2>&1; then
     ok "sandbox ${SANDBOX} exists"
   else
+    # No --upload here: in 0.1.9 the CLI keeps the create stream open for it and loses it
+    # ("h2 protocol error ... broken pipe") although the sandbox is created. Upload afterwards.
     openshell sandbox create --name "$SANDBOX" --from "$(image claude-code-sandbox)" \
       --policy "${AS_DIR}/openshell/policy.yaml" --provider company-llm \
-      --env "ANTHROPIC_BASE_URL=$(llm_base)" --upload "${AS_DIR}/sample-project:/sandbox/sample-project" \
-      --detach >/dev/null
+      --env "ANTHROPIC_BASE_URL=$(llm_base)" --detach >/dev/null
     wait_until 300 "sandbox ${SANDBOX} Ready" sandbox_ready && ok "sandbox ${SANDBOX} Ready"
+  fi
+  if openshell sandbox exec "$SANDBOX" -- test -f /sandbox/sample-project/pricing.py >/dev/null 2>&1; then
+    ok "sample-project already in /sandbox/sample-project"
+  else
+    # upload <dir> <dest> puts the folder itself into <dest>
+    openshell sandbox upload "$SANDBOX" "${AS_DIR}/sample-project" /sandbox >/dev/null 2>&1 || die "upload of sample-project to ${SANDBOX} failed"
+    ok "sample-project uploaded to /sandbox/sample-project"
   fi
   oc get pods -n "$OS_NS" -o wide | sed 's/^/    /'
 }
@@ -358,8 +491,10 @@ openshell_claude() {
 openshell_pypi() {
   openshell_cli
   step "Live policy change: python3 (pip) may read pypi.org + files.pythonhosted.org"
+  # one endpoint per update: --rule-name takes exactly one --add-endpoint (0.1.9)
   openshell policy update "$SANDBOX" --rule-name pypi --binary /usr/bin/python3.9 \
-    --add-endpoint pypi.org:443:read-only:rest:enforce \
+    --add-endpoint pypi.org:443:read-only:rest:enforce --wait
+  openshell policy update "$SANDBOX" --rule-name pypi-files --binary /usr/bin/python3.9 \
     --add-endpoint files.pythonhosted.org:443:read-only:rest:enforce --wait
   ok "applied to the running sandbox, no restart"
 }
@@ -382,10 +517,10 @@ test_all() {
   step "LLM API, Anthropic endpoint"
   local base; base=$(llm_base)
   [[ "$(curl -s -o /dev/null -w '%{http_code}' "${base}/v1/messages" -d '{}')" == 401 ]] && ok "no key: 401" || fail "no key: not 401"
-  anthropic_ok sandbox && ok "consumer sandbox: model 'cloud' answers" || fail "consumer sandbox: no answer"
+  anthropic_ok sandbox && ok "consumer sandbox: model '$(check_model)' answers" || fail "consumer sandbox: no answer"
   # a failed tool call (is_error) must not break the session (the Lua shim on the llm-gateway)
-  local r; r=$(curl -s -m 60 "${base}/v1/messages" -H "Authorization: Bearer $(key_of sandbox)" -H 'content-type: application/json' \
-    -d '{"model":"cloud","max_tokens":30,"tools":[{"name":"Bash","description":"run","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}}],"messages":[{"role":"user","content":"run ls"},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Exit code 2","is_error":true}]}]}')
+  local r; r=$(curl -s -m 120 "${base}/v1/messages" -H "Authorization: Bearer $(key_of sandbox)" -H 'content-type: application/json' \
+    -d '{"model":"'"$(check_model)"'","max_tokens":30,"tools":[{"name":"Bash","description":"run","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}}],"messages":[{"role":"user","content":"run ls"},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Exit code 2","is_error":true}]}]}')
   grep -q '"type":"message"' <<<"$r" && ok "tool error (is_error) accepted" || fail "tool error rejected: ${r:0:160}"
   step "Images"
   local is; for is in claude-code-sandbox claude-code-udi; do
@@ -432,7 +567,7 @@ destroy() {
   info "OpenShell: ./deploy.sh agent-sandboxes openshell-uninstall"
 }
 
-usage() { sed -n '2,37p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 cmd=${1:-help}; shift || true
 case "$cmd" in
@@ -444,6 +579,7 @@ case "$cmd" in
   devspaces-claude)     devspaces_claude "$@" ;;
   devspaces-fence)      devspaces_fence "$@" ;;
   openshell-install)    openshell_install ;;
+  openshell-cli)        openshell_cli_install ;;
   openshell-connect)    openshell_connect ;;
   openshell-sandbox)    openshell_sandbox ;;
   openshell-check)      openshell_check ;;

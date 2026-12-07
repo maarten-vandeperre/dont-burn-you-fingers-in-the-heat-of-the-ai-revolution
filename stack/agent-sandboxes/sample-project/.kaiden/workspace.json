@@ -2,5 +2,14 @@
   "network": {
     "mode": "deny",
     "hosts": ["registry.npmjs.org", "pypi.org", "files.pythonhosted.org"]
-  }
+  },
+  "environment": [
+    {"name": "ANTHROPIC_BASE_URL", "value": "https://llm-gateway.apps.ocp.tdkpq.sandbox879.opentlc.com/anthropic"},
+    {"name": "ANTHROPIC_DEFAULT_HAIKU_MODEL", "value": "cloud"},
+    {"name": "ANTHROPIC_DEFAULT_SONNET_MODEL", "value": "cloud"},
+    {"name": "ANTHROPIC_DEFAULT_OPUS_MODEL", "value": "cloud"},
+    {"name": "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "value": "16000"},
+    {"name": "DISABLE_PROMPT_CACHING", "value": "1"},
+    {"name": "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "value": "1"}
+  ]
 }

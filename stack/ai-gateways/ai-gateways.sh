@@ -90,6 +90,7 @@ deploy() {
   praxis_maas_key
   praxis_openai_key
   oc apply -k "${GW_DIR}/praxis" >/dev/null
+  models_network_access
   oc delete route praxis-ai-maas -n "$NS" --ignore-not-found >/dev/null   # older versions published it
   oc rollout restart deploy/praxis-ai -n "$NS" >/dev/null                  # pick up a new key
   oc rollout status deploy/praxis-ai -n "$NS" --timeout=180s >/dev/null && ok "praxis-ai running"
@@ -447,9 +448,11 @@ EOF
     && ok "MCPGatewayExtension ready (broker/router: deploy/mcp-gateway)"
   oc rollout status deploy/mcp-models deploy/mcp-ops -n "$MCP_NS" --timeout=180s >/dev/null 2>&1 || true
   # the broker picks up new registrations when its mounted config Secret syncs (up to ~1 min)
+  # all registrations Ready (models, ops; demo 16 adds finops), not just "exactly two"
   wait_until 180 "MCP servers registered" bash -c \
-    "[[ \$(oc get mcpserverregistration -n ${MCP_NS} -o jsonpath='{.items[*].status.conditions[0].status}') == 'True True' ]]" \
-    && ok "MCPServerRegistrations models, ops ready"
+    "s=\$(oc get mcpserverregistration -n ${MCP_NS} -o jsonpath='{range .items[*]}{.metadata.name}={.status.conditions[0].status}{\" \"}{end}'); \
+     [[ \$s == *models=True* && \$s == *ops=True* && \$s != *=False* && \$s != *'= '* ]]" \
+    && ok "MCPServerRegistrations ready: $(oc get mcpserverregistration -n "$MCP_NS" -o jsonpath='{.items[*].metadata.name}')"
   for p in authpolicy/mcp-auth authpolicy/mcp-ops-tools ratelimitpolicy/mcp-tool-limits telemetrypolicy/mcp-telemetry; do
     wait_until 120 "$p enforced" bash -c \
       "[[ \$(oc get $p -n ${MCP_NS} -o jsonpath='{.status.conditions[?(@.type==\"Enforced\")].status}') == True ]]" \
@@ -605,6 +608,24 @@ metrics() {
     || info "(no Limitador metrics endpoint reachable)"
 }
 
+# Praxis reaches the model servers directly. OpenShift AI 3.6 isolates them with a NetworkPolicy per
+# LLMInferenceService: then add ours for namespace ai-gateways. Without such a platform policy
+# (3.4) the pods are open, and ours would be the only one selecting them, which isolates them and
+# cuts off the MaaS gateway: then make sure it is NOT there.
+models_network_access() {
+  local platform
+  platform=$(oc get networkpolicy -n "$MODELS_NS" -o json 2>/dev/null | jq -r '[.items[]
+      | select(.metadata.name != "allow-ai-gateways-to-models")
+      | select(.metadata.ownerReferences[]?.kind == "LLMInferenceService")] | length' || echo 0)
+  if [[ "${platform:-0}" -gt 0 ]]; then
+    oc apply -f "${GW_DIR}/praxis/networkpolicy-models.yaml" >/dev/null
+    ok "models isolated by the platform (${platform} NetworkPolicies): ai-gateways admitted on port 8000"
+  else
+    oc delete networkpolicy allow-ai-gateways-to-models -n "$MODELS_NS" --ignore-not-found >/dev/null
+    ok "models not isolated by the platform: no extra NetworkPolicy needed"
+  fi
+}
+
 # ----------------------------------------------------------------------------- status / urls / destroy
 status() {
   step "Praxis AI"
@@ -641,6 +662,7 @@ urls() {
 destroy() {
   step "Removing the AI gateways demo"
   oc delete referencegrant allow-ai-gateways-qwen allow-ai-gateways-gemma -n "$MODELS_NS" --ignore-not-found >/dev/null
+  oc delete networkpolicy allow-ai-gateways-to-models -n "$MODELS_NS" --ignore-not-found >/dev/null
   oc delete clusterrolebinding ai-gateway-console-monitoring-view --ignore-not-found >/dev/null
   # Part G, if deployed: its namespace and the Role it holds in maas-models (the one in
   # ai-gateways goes with that namespace). The operator stays installed.

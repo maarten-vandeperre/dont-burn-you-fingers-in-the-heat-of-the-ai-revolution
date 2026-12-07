@@ -58,7 +58,8 @@ tool authorization and limits).
 1. Installed: `./deploy.sh stack` (OpenShift AI with MLflow, tracing), demo 15's
    `./deploy.sh ai-gateways deploy` and `./deploy.sh ai-gateways mcp` (the LLM API and the MCP
    gateway). An OpenAI key for demo 15 (`./deploy.sh ai-gateways openai-key`) makes model `cloud`
-   work; without it, use model `smart` (local Qwen) and a local judge (see "Variations").
+   work; without it the scripts default to model `smart` (local Qwen) as agent and as judge
+   (`ask`, `load`, `test`, the evaluation; `AGENTOPS_MODEL=cloud|smart` overrides), see "Variations".
 2. Deploy this demo (about 5 minutes, the first time includes an image build):
    ```bash
    ./deploy.sh agentops deploy

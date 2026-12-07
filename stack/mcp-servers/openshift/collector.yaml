@@ -1,0 +1,109 @@
+# Trace collector of demo 18. Receives the spans of
+#   * the Gen AI playground (OGX in ai-tenants: mcp-servers.sh points its OTLP exporter here) and
+#   * the two MCP servers (they continue the playground's trace via the traceparent header),
+# and forwards them to
+#   * MLflow: experiment "gen-ai-playground" in workspace ai-tenants (the playground's project),
+#     authenticated with this collector's service account (RoleBinding below)
+#   * Tempo (console > Observe > Traces), through the platform collector in tracing-system.
+# Endpoint + experiment id: ConfigMap mcp-traces-mlflow, written by mcp-servers.sh (over the defaults).
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: mcp-traces
+  namespace: coffee-mcp
+spec:
+  mode: deployment
+  replicas: 1
+  envFrom:
+    - configMapRef:
+        name: mcp-traces-mlflow-defaults
+    - configMapRef:
+        name: mcp-traces-mlflow      # written by mcp-servers.sh, overrides the defaults
+        optional: true
+  config:
+    extensions:
+      bearertokenauth/mlflow:
+        filename: /var/run/secrets/kubernetes.io/serviceaccount/token
+    receivers:
+      otlp:
+        protocols:
+          grpc: {endpoint: 0.0.0.0:4317}
+          http: {endpoint: 0.0.0.0:4318}
+    processors:
+      batch: {timeout: 2s}
+      # OGX internals that would bury the conversations: its SQLite job store (polled every second,
+      # each poll a trace of its own), DB-API "connect" spans, and one ASGI "http send" span per
+      # streamed chunk. Dropping a span keeps the rest of its trace intact.
+      filter/noise:
+        error_mode: ignore
+        traces:
+          span:
+            - 'attributes["db.system"] == "sqlite"'
+            - 'name == "connect"'
+            - 'IsMatch(name, " http (send|receive)$")'
+      memory_limiter: {check_interval: 1s, limit_percentage: 80, spike_limit_percentage: 15}
+    exporters:
+      otlphttp/mlflow:
+        traces_endpoint: ${env:MLFLOW_OTLP_TRACES_ENDPOINT}
+        compression: none
+        headers:
+          x-mlflow-experiment-id: ${env:MLFLOW_EXPERIMENT_ID}
+          X-MLFLOW-WORKSPACE: ${env:MLFLOW_WORKSPACE}
+        auth: {authenticator: bearertokenauth/mlflow}
+        tls: {insecure_skip_verify: true}   # lab clusters often use the self-signed router certificate
+        retry_on_failure: {enabled: true, max_elapsed_time: 60s}
+      otlp/platform:
+        endpoint: otel-collector.tracing-system.svc.cluster.local:4317
+        tls: {insecure: true}
+    service:
+      extensions: [bearertokenauth/mlflow]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, filter/noise, batch]
+          exporters: [otlphttp/mlflow, otlp/platform]
+---
+# Defaults keep the collector valid until mcp-servers.sh has created the MLflow experiment.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-traces-mlflow-defaults
+  namespace: coffee-mcp
+data:
+  MLFLOW_OTLP_TRACES_ENDPOINT: http://mlflow-not-configured.invalid/v1/traces
+  MLFLOW_EXPERIMENT_ID: "0"
+  MLFLOW_WORKSPACE: ai-tenants
+---
+# mlflow-integration: the OpenShift AI role for service accounts that only write traces, runs and
+# models, in the MLflow workspace = project ai-tenants. Its name changed between releases
+# (3.4: mlflow-integration, 3.6: mlflow-operator-mlflow-integration): bound under both names, a
+# RoleBinding to a role that does not exist grants nothing and is harmless.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: coffee-mcp-traces-mlflow-operator-integration
+  namespace: ai-tenants
+  labels: {app.kubernetes.io/part-of: coffee-mcp-demo}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mlflow-operator-mlflow-integration
+subjects:
+  - kind: ServiceAccount
+    name: mcp-traces-collector
+    namespace: coffee-mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: coffee-mcp-traces-mlflow-integration
+  namespace: ai-tenants
+  labels: {app.kubernetes.io/part-of: coffee-mcp-demo}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mlflow-integration
+subjects:
+  - kind: ServiceAccount
+    name: mcp-traces-collector
+    namespace: coffee-mcp

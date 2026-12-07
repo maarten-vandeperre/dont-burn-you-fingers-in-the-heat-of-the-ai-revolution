@@ -1,6 +1,8 @@
 # The platform's OpenTelemetry collector forwards the coffee shop's AI traces to MLflow (workspace =
 # this project). mlflow-integration is the OpenShift AI role for service accounts that only write
-# traces, runs and models (no delete, no control plane).
+# traces, runs and models (no delete, no control plane). Named mlflow-integration on 3.4 and
+# mlflow-operator-mlflow-integration on 3.6: bound under both names (a binding to a role that does
+# not exist grants nothing).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
@@ -9,6 +11,19 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: mlflow-integration
+subjects:
+  - kind: ServiceAccount
+    name: otel-collector
+    namespace: tracing-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: otel-collector-mlflow-operator-mlflow-integration
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mlflow-operator-mlflow-integration
 subjects:
   - kind: ServiceAccount
     name: otel-collector

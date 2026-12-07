@@ -9,7 +9,8 @@
 #   ./deploy.sh agentops ask "<question>" [model] [prompt]
 #                                          one question; prints answer, steps, trace id
 #   ./deploy.sh agentops load [n] [model] [prompt]
-#                                          n questions (default 8, model cloud, prompt production)
+#                                          n questions (default 8, model cloud with an OpenAI key in
+#                                          demo 15, else the local smart; prompt production)
 #                                          as live traffic, for the judge
 #   ./deploy.sh agentops prompts [show|register|promote <version>]
 #                                          the MLflow prompt registry (finops-agent)
@@ -60,6 +61,29 @@ host_of() { oc get route "$1" -n "$2" -o jsonpath='{.spec.host}' 2>/dev/null; }
 agent_url() { echo "https://$(host_of finops-agent "$NS")"; }
 in_agent() { oc exec -n "$NS" deploy/finops-agent -c agent -- /usr/bin/python3.12 -u "$@"; }
 
+# demo 15's OpenAI key (Secret ai-gateways/praxis-openai-key) is set AND accepted by OpenAI
+# (an expired or revoked key answers 401 "token_invalidated"). Checked once per run.
+OPENAI_KEY_STATE=""
+openai_key_works() {
+  if [[ -z "$OPENAI_KEY_STATE" ]]; then
+    local k code
+    k=$(oc get secret praxis-openai-key -n ai-gateways -o jsonpath='{.data.OPENAI_API_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)
+    if [[ -z "$k" || "$k" == not-set ]]; then OPENAI_KEY_STATE=missing
+    else
+      code=$(curl -s -o /dev/null -m 15 -w '%{http_code}' https://api.openai.com/v1/models -H "Authorization: Bearer ${k}" || true)
+      [[ "$code" == 200 ]] && OPENAI_KEY_STATE=ok || OPENAI_KEY_STATE="rejected (HTTP ${code})"
+    fi
+  fi
+  [[ "$OPENAI_KEY_STATE" == ok ]]
+}
+# Model "cloud" is OpenAI (gpt-4o-mini) behind the demo 15 LLM API: only usable when demo 15 holds a
+# real OpenAI key (./deploy.sh ai-gateways openai-key). Otherwise everything defaults to the local
+# model "smart" (Qwen on OpenShift AI), as agent and as judge. AGENTOPS_MODEL overrides.
+default_model() {
+  if [[ -n "${AGENTOPS_MODEL:-}" ]]; then echo "$AGENTOPS_MODEL"; return; fi
+  openai_key_works && echo cloud || echo smart
+}
+
 # ----------------------------------------------------------------------------- deploy
 params() {
   local mlflow llm mcp console
@@ -78,7 +102,8 @@ OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://otel-collector.tracing-system.svc.clus
 OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf
 LLM_BASE_URL=https://${llm}/v2
 MCP_URL=https://${mcp}/mcp
-JUDGE_MODEL=openai:/cloud
+JUDGE_MODEL=openai:/$(default_model)
+EVAL_AGENT_MODEL=$(default_model)
 AGENT_MODELS=cloud,smart,fast
 CONSOLE_URL=${console}
 EOF
@@ -130,7 +155,7 @@ code() {
 # ----------------------------------------------------------------------------- demo commands
 ask() {  # ask <question> [model] [prompt] [source]
   need jq
-  local q=${1:?usage: ask "<question>" [model] [prompt]} m=${2:-cloud} p=${3:-production} s=${4:-ui}
+  local q=${1:?usage: ask "<question>" [model] [prompt]} m=${2:-$(default_model)} p=${3:-production} s=${4:-ui}
   curl -sk --max-time 300 "$(agent_url)/api/ask" -H 'content-type: application/json' \
     -d "$(jq -cn --arg q "$q" --arg m "$m" --arg p "$p" --arg s "$s" '{question:$q, model:$m, prompt:$p, source:$s}')"
 }
@@ -143,7 +168,7 @@ ask_cmd() {
                 else "    TOOL \(.tool) \(.args|tostring) \(.ms) ms" end)'
 }
 load() {
-  local n=${1:-8} m=${2:-cloud} p=${3:-production} i qs=(
+  local n=${1:-8} m=${2:-$(default_model)} p=${3:-production} i qs=(
     "Which team spent the most on LLMs in the last 7 days, and is it within its budget?"
     "Why did the support team's LLM cost go up?"
     "Is the payments team within its LLM budget?"
@@ -186,7 +211,7 @@ test_all() {
   local cfg; cfg=$(curl -sk "$(agent_url)/api/config")
   [[ "$(echo "$cfg" | jq '.versions|length')" -ge 2 ]] && ok "finops-agent: $(echo "$cfg" | jq -c '.aliases')" || fail "prompt versions missing: ./deploy.sh agentops prompts register"
   step "One question, end to end (LLM API + MCP gateway + PostgreSQL + budget-api)"
-  local out; out=$(ask "Is the payments team within its LLM budget?" cloud production ui)
+  local out; out=$(ask "Is the payments team within its LLM budget?" "$(default_model)" production ui)
   [[ "$(echo "$out" | jq -r .status)" == ok ]] && ok "answer: $(echo "$out" | jq -r .answer | head -c 120 | tr '\n' ' ')" || fail "$(echo "$out" | head -c 300)"
   local tools; tools=$(echo "$out" | jq -r '[.steps[] | select(.type=="tool") | .tool] | join(",")')
   [[ "$tools" == *finops_team_budget* ]] && ok "tools used: ${tools}" || fail "expected finops_team_budget, got '${tools}'"
