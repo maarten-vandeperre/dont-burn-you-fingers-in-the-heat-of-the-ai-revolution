@@ -79,11 +79,13 @@ from Part D, on gateway `openshift`.
  │ ./deploy.sh ...  │          │  providers (keys),        │   │  Podman          │   │  Landlock + seccomp      │
  └──────────────────┘          │  profiles, decision logs  │   │ OpenShift:       │   │ supervisor (trusted):    │
                                │                           │   │  Kubernetes      │   │  L4/L7 proxy, key        │
-   gateways known to this      │ laptop: kaiden-local,     │   │  (Agent Sandbox  │   │  injection, policy       │
+   gateways known to this      │ laptop: local-gateway,    │   │  (Agent Sandbox  │   │  injection, policy       │
    laptop (Kaiden + CLI):      │  127.0.0.1, Kaiden starts │   │  CRD, 2 pods)    │   │  engine, OCSF logs       │
-   kaiden-local, openshift     │ cluster: openshift, Route │   └──────────────────┘   └──────────────────────────┘
+   local-gateway, openshift    │ cluster: openshift, Route │   └──────────────────┘   └──────────────────────────┘
                                │  + client certificate     │
                                └───────────────────────────┘
+   (local gateway: plain gRPC on 127.0.0.1, no login; cluster gateway: mTLS with the client
+   certificate from openshell-connect)
 ```
 
 The same policy language, provider (key) mechanism and logs on both gateways: what a developer tries
@@ -141,8 +143,8 @@ says) becomes OpenShell objects on the chosen gateway:
 
 | In Kaiden | In OpenShell |
 |---|---|
-| Gateway (Workspace step; the dropdown appears once Kaiden knows more than one) | where the sandbox is created: `kaiden-local` (laptop) or `openshift` (cluster) |
-| Project folder | `kaiden-local`: **bind-mounted** read-write (the agent's edits land in your folder). A remote gateway: **uploaded** as a copy |
+| Gateway (Workspace step; the dropdown appears once Kaiden knows more than one) | where the sandbox is created: `local-gateway` (laptop) or `openshift` (cluster) |
+| Project folder | a local gateway: **bind-mounted** read-write (the agent's edits land in your folder). A remote gateway: **uploaded** as a copy |
 | Agent & Model (Claude Code, model `cloud`) | the agent's image and command; the model goes into Claude Code's settings |
 | LLM provider key (Settings > Models) | a **provider** on the gateway, from a copy of the Anthropic provider profile pointed at your base URL: the agent sees a placeholder, the supervisor adds the key towards that host only |
 | Networking: *Deny All*, *Developer Preset* (`registry.npmjs.org`, `pypi.python.org`), extra hosts; in `workspace.json`: `"network": {"mode": "deny", "hosts": [...]}` | network rule `kdn-network`: those hosts on 443 and 80, **for any binary** (`/**`), plus rule `kdn-model` for the model host |
@@ -227,7 +229,7 @@ What that sharing means:
    what a misbehaving agent would try.
 2. **You and the agent see each other's files.** A file you create in the Shell Terminal is visible
    to the agent and the other way round: don't paste secrets into files or commands there.
-3. **Neither is your Mac.** For work on the host, use your IDE. On a local gateway (`kaiden-local`)
+3. **Neither is your Mac.** For work on the host, use your IDE. On a local gateway (`local-gateway`)
    the project folder is mounted, so the agent's edits show up directly in your IDE. On a remote
    gateway (`openshift`) the sandbox works on an uploaded copy: its changes don't reach your
    folder by themselves.
@@ -287,11 +289,13 @@ credentials) isn't. Network access follows the project's policy. The model key s
   2. `./deploy.sh agent-sandboxes kaiden`: creates the `laptop` consumer key, prints the base URL
      and the key, and writes this cluster's LLM API URL into the sample project's
      `.kaiden/workspace.json` (see A2).
-  3. **Settings** (gear, bottom left) > OpenShell > **Gateways**: you need a local gateway, normally
-     `kaiden-local` (Kaiden's default). If only `openshift` is listed (registered by Part D's
-     `openshell-connect`), **create a local gateway**: driver **VM** (a libkrun micro-VM per sandbox)
-     or **Podman** (needs a running Podman machine, `podman machine list`), name `kaiden-local`, and
-     start it. The `openshift` gateway may stay: it's Part D's.
+  3. **Settings** (gear, bottom left) > OpenShell > **Gateways**: you need a local gateway. If only
+     `openshift` is listed (registered by Part D's `openshell-connect`), **create a local gateway**:
+     driver **VM** (a libkrun micro-VM per sandbox) or **Podman** (needs a running Podman machine,
+     `podman machine list`); keep the proposed name `local-gateway` (any name works, this guide
+     uses that one). It starts on `127.0.0.1` and becomes the active gateway. The `openshift`
+     gateway may stay: it's Part D's. Check from a terminal: `openshell status -g local-gateway`
+     says *Connected*.
   4. The Claude connection: **Settings** > AI tools > **Models** > **LLM Providers** > **Claude**
      (or, in the Create Workspace wizard, the **Claude** button under *No compatible models
      available*). Two fields:
@@ -310,8 +314,10 @@ credentials) isn't. Network access follows the project's policy. The model key s
 
 **A2. A workspace for the sample project.**
 * **Do:** **Workspaces** > **Create Workspace**. Five steps:
-  1. **Workspace**: gateway **kaiden-local** (the dropdown is there because Kaiden knows two
-     gateways), project folder `stack/agent-sandboxes/sample-project`. Kaiden says *An existing
+  1. **Workspace**: gateway **local-gateway**. The *Gateway* dropdown only appears when Kaiden
+     knows more than one gateway; without it, the workspace goes to the only one there is (check
+     it's not `openshift`). The wizard remembers where you were: if it opens at step 2 with
+     *Workspace* already ticked, click **Back** to see step 1. Project folder `stack/agent-sandboxes/sample-project`. Kaiden says *An existing
      workspace configuration was found in this folder*.
      * Shortcut: **Start workspace as-is** uses the folder's `.kaiden/workspace.json` unchanged
        and skips steps 3 to 5. It's greyed out until a model is selected: then **Continue** to

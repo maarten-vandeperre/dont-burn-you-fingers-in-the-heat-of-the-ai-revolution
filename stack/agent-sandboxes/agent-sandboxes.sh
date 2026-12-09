@@ -240,8 +240,8 @@ kaiden() {
   echo
   kaiden_workspace_config "${base}"
   ok "stack/agent-sandboxes/sample-project/.kaiden/workspace.json: ANTHROPIC_BASE_URL=${base}"
-  info "Kaiden: Settings > OpenShell > Gateways needs a local gateway (kaiden-local); then"
-  info "        Workspaces > Create Workspace, gateway kaiden-local, folder stack/agent-sandboxes/sample-project,"
+  info "Kaiden: Settings > OpenShell > Gateways needs a local gateway (e.g. local-gateway); then"
+  info "        Workspaces > Create Workspace, gateway local-gateway (Back to step 1 if the wizard opens at step 2), folder stack/agent-sandboxes/sample-project,"
   info "        'Start workspace as-is' (the config above), Claude, model cloud"
   echo
   info "Claude Code directly, in a terminal (the same settings the images bake in):"
