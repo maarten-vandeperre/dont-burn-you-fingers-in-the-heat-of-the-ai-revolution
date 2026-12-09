@@ -229,21 +229,23 @@ kaiden() {
      && ! compgen -G "${HOME}/Applications/[Kk]aiden*.app" >/dev/null; then
     warn "Kaiden Desktop not found. Install it: brew tap openkaiden/kaiden && brew trust --cask openkaiden/kaiden/kaiden && brew install --cask kaiden"
   fi
-  local k; k=$(ensure_key laptop)
+  local k base
+  k=$(ensure_key laptop); [[ -n "$k" ]] || die "no LLM API key for consumer 'laptop'"
+  base=${base}        # dies (exit) when demo 15 isn't there: nothing written below
   info "Consumer 'laptop' (gold). Kaiden: Settings (gear, bottom left) > AI tools > Models > LLM Providers > Claude:"
   echo
-  echo "    Base URL : $(llm_base)"
+  echo "    Base URL : ${base}"
   echo "    API key  : ${k:0:12}...   (full key: oc get secret llm-key-laptop -n ai-gateways -o jsonpath='{.data.api_key}' | base64 -d)"
   echo "    Models   : cloud (gpt-4o-mini, gold tier), smart (in-cluster Qwen), fast (in-cluster Gemma)"
   echo
-  kaiden_workspace_config "$(llm_base)"
-  ok "stack/agent-sandboxes/sample-project/.kaiden/workspace.json: ANTHROPIC_BASE_URL=$(llm_base)"
+  kaiden_workspace_config "${base}"
+  ok "stack/agent-sandboxes/sample-project/.kaiden/workspace.json: ANTHROPIC_BASE_URL=${base}"
   info "Kaiden: Settings > OpenShell > Gateways needs a local gateway (kaiden-local); then"
   info "        Workspaces > Create Workspace, gateway kaiden-local, folder stack/agent-sandboxes/sample-project,"
   info "        'Start workspace as-is' (the config above), Claude, model cloud"
   echo
   info "Claude Code directly, in a terminal (the same settings the images bake in):"
-  echo "    export ANTHROPIC_BASE_URL=$(llm_base) ANTHROPIC_AUTH_TOKEN=<key> ANTHROPIC_MODEL=cloud \\"
+  echo "    export ANTHROPIC_BASE_URL=${base} ANTHROPIC_AUTH_TOKEN=<key> ANTHROPIC_MODEL=cloud \\"
   echo "      ANTHROPIC_DEFAULT_HAIKU_MODEL=cloud ANTHROPIC_DEFAULT_SONNET_MODEL=cloud ANTHROPIC_DEFAULT_OPUS_MODEL=cloud \\"
   echo "      CLAUDE_CODE_MAX_CONTEXT_TOKENS=128000 CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 DISABLE_PROMPT_CACHING=1"
 }
@@ -570,6 +572,12 @@ destroy() {
 usage() { sed -n '2,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 cmd=${1:-help}; shift || true
+# Everything but help and the local CLI install talks to the cluster: fail here, once and clearly,
+# instead of half-running with empty hosts (and writing them into files).
+case "$cmd" in
+  help|-h|--help|openshell-cli) ;;
+  *) oc whoami >/dev/null 2>&1 || die "not logged in to OpenShift (oc whoami fails: token expired?): oc login first" ;;
+esac
 case "$cmd" in
   deploy)               deploy ;;
   claude)               claude_pod "$@" ;;
