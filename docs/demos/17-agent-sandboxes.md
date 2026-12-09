@@ -177,17 +177,68 @@ package). With the second, only Node.js may go there, and only to read.
 
 ### Kaiden's two terminals
 
-A Kaiden workspace has two terminal tabs, both **inside the sandbox** (neither is a shell on your
-Mac):
+A Kaiden workspace has two terminal tabs. Both are shells **inside the same sandbox** (neither is a
+shell on your Mac): same filesystem, same environment, same placeholder key, same network rules.
+What differs is who works in them: the **Agent's Terminal** is where the agent works, the **Shell
+Terminal** is where you check its work.
 
-| Tab | What runs in it | Use it to |
+**Agent's Terminal: where the agent works.** Kaiden opens a shell in the sandbox and starts the
+agent's command in it (`claude` for Claude Code): this tab is that interactive session. The session
+runs in Kaiden, not in the tab: close the tab or the window and the agent keeps working; come back
+and Kaiden reconnects and shows the screen again (if the session ended, it starts the agent again).
+Use it for:
+* **giving the task and steering**: the prompt, follow-up questions, corrections ("don't touch the
+  tests, fix the code");
+* **approving what the agent does**: Claude Code asks before it edits a file or runs a command, you
+  answer here. The human check *within* the agent;
+* **following its work**: which files it reads, which commands it runs, what output it gets;
+* **controlling the agent**: interrupt it (Esc), slash commands (`/model`, `/permissions`,
+  `/clear`), end it and start a new conversation;
+* **long tasks**: start a refactor, close the window, come back to the same session later.
+
+Everything that goes *through* the agent, judged by what the agent tells you.
+
+**Shell Terminal: where you check its work.** A second, plain shell in the same sandbox, without an
+agent (Kaiden keeps it running too). Use it for:
+* **checking the result yourself**: the agent says "tests pass", you run `python3 -m unittest`;
+* **reviewing the changes**: `git status`, `git diff` before you accept anything;
+* **watching while it works**: `ps` / `top` for what it started, a log file while the agent is
+  busy in the other tab;
+* **testing the limits** (A3): `curl https://example.com` is refused, `ls ~/.ssh` shows nothing of
+  your Mac, `env | grep ANTHROPIC` shows a placeholder, `curl https://pypi.org/simple/` works
+  (an allowed host);
+* **fixing what the agent can't**: stop a hung process it started, clean up a broken environment,
+  find out why a download fails (network rule? DNS?);
+* **preparing things** the agent then uses: a test file, sample input, a package (if the network
+  rules allow it).
+
+Everything you do *next to* the agent, without going through it.
+
+| | Agent's Terminal | Shell Terminal |
 |---|---|---|
-| **Agent's Terminal** | a shell in which Kaiden starts the agent's command (`claude`): the interactive Claude Code session. Kaiden keeps it running when you close the tab or the window; reopening reattaches and replays the screen | work with the agent: give it the task, approve its tool calls |
-| **Shell Terminal** | a second, plain shell in the same sandbox, without an agent (also kept running) | look over the agent's shoulder: run the tests, `git diff`, try `curl` or `ls ~/.ssh` (A3) |
+| Who types | mostly the agent (you approve and steer) | you |
+| Starts with | `claude` | a plain shell prompt |
+| Survives closing the tab | yes | yes |
+| Filesystem, network rules, placeholder key | the sandbox's | the same sandbox's |
 
-Same sandbox, same policy, same placeholder key: what you type in the Shell Terminal is exactly as
-restricted as what the agent does. (A sandbox Kaiden didn't create, like `claude-dev`, has no agent
-command: there, Agent's Terminal opens a plain shell too.)
+What that sharing means:
+1. **The Shell Terminal is no way around the sandbox.** What the agent may not do, you can't do
+   from there either. That makes it the honest place to show the sandbox works: you try exactly
+   what a misbehaving agent would try.
+2. **You and the agent see each other's files.** A file you create in the Shell Terminal is visible
+   to the agent and the other way round: don't paste secrets into files or commands there.
+3. **Neither is your Mac.** For work on the host, use your IDE. On a local gateway (`kaiden-local`)
+   the project folder is mounted, so the agent's edits show up directly in your IDE. On a remote
+   gateway (`openshift`) the sandbox works on an uploaded copy: its changes don't reach your
+   folder by themselves.
+
+(A sandbox Kaiden didn't create, like `claude-dev`, has no agent command: there, the Agent's
+Terminal opens a plain shell too.)
+
+**In the demo:** put the two side by side. Left, the Agent's Terminal: give the task, approve the
+edits, watch it fix `pricing.py`. Right, the Shell Terminal: run the tests yourself, `git diff`,
+then `curl example.com` and `ls ~/.ssh`. *"Left is the agent doing the work, right is me checking
+it, and both of us are inside the same sandbox."*
 
 ---
 
@@ -241,11 +292,16 @@ credentials) isn't. Network access follows the project's policy. The model key s
      `openshell-connect`), **create a local gateway**: driver **VM** (a libkrun micro-VM per sandbox)
      or **Podman** (needs a running Podman machine, `podman machine list`), name `kaiden-local`, and
      start it. The `openshift` gateway may stay: it's Part D's.
-  4. **Settings** > AI tools > **Models** > **LLM Providers** > **Claude**: API key = the `laptop`
-     key, custom base URL = `https://llm-gateway.<apps>/anthropic` (both from step 2). Kaiden lists
-     the models through the company API: `cloud` (gpt-4o-mini, gold tier), `smart` (in-cluster
-     Qwen), `fast` (in-cluster Gemma). Or, fully local: **Models** > **Local** shows Ollama when it
-     runs.
+  4. The Claude connection: **Settings** > AI tools > **Models** > **LLM Providers** > **Claude**
+     (or, in the Create Workspace wizard, the **Claude** button under *No compatible models
+     available*). Two fields:
+     * **Custom base URL**: `https://llm-gateway.<apps>/anthropic`
+     * **API key**: the `laptop` key:
+       `oc get secret llm-key-laptop -n ai-gateways -o jsonpath='{.data.api_key}' | base64 -d | pbcopy`
+
+     (Not "Grab a key": that's a personal key from anthropic.com.) Kaiden lists the models through
+     the company API: `cloud` (gpt-4o-mini, gold tier), `smart` (in-cluster Qwen), `fast`
+     (in-cluster Gemma). Or, fully local: **Models** > **Local** shows Ollama when it runs.
 * **What happens:** the key goes into Kaiden's secret storage (the macOS Keychain). For each
   workspace, Kaiden turns it into an OpenShell provider on the gateway: the agent gets a
   placeholder, the supervisor puts the key on requests to the LLM API host only.
@@ -253,19 +309,34 @@ credentials) isn't. Network access follows the project's policy. The model key s
   just one more consumer of the company LLM API."
 
 **A2. A workspace for the sample project.**
-* **Do:** **Workspaces** > **Create Workspace**. The wizard has five steps: Workspace, Agent &
-  Model, Tools & Secrets, File System, Networking.
-  1. *Workspace*: gateway **kaiden-local** (the dropdown is there because Kaiden knows two
+* **Do:** **Workspaces** > **Create Workspace**. Five steps:
+  1. **Workspace**: gateway **kaiden-local** (the dropdown is there because Kaiden knows two
      gateways), project folder `stack/agent-sandboxes/sample-project`. Kaiden says *An existing
      workspace configuration was found in this folder*.
-  2. Click **Start workspace as-is**: the folder's `.kaiden/workspace.json` is used unchanged.
-     The button is greyed out while no model is selected: then first **Continue** to *Agent &
-     Model*, pick **Claude Code** and model **cloud**, go **Back** and click it.
-     (*Merge with existing* walks through the other steps but replaces the network part with what
-     you pick there; *Replace existing* starts from scratch.)
-  3. In the workspace: tab **Agent's Terminal** (Claude Code), task:
-     *"Run the unit tests with python3 -m unittest, find the bug in pricing.py, fix it, run the
-     tests again and summarize the fix in two sentences."*
+     * Shortcut: **Start workspace as-is** uses the folder's `.kaiden/workspace.json` unchanged
+       and skips steps 3 to 5. It's greyed out until a model is selected: then **Continue** to
+       step 2, pick Claude Code and `cloud`, **Back**, and click it.
+     * Otherwise leave **Merge with existing** selected and **Continue**.
+  2. **Agent & Model**: click the **Claude Code** card (OpenCode is the default). *Model for
+     workspace* lists `cloud`, `smart`, `fast`: pick **cloud**, **Continue**. "No compatible
+     models available" = no Claude connection yet: the **Claude** button creates it (A1, step 4);
+     if Kaiden doesn't come back to the wizard, open Create Workspace again.
+  3. **Tools & Secrets**: keep the defaults (no skills, MCP servers or vault secrets needed),
+     **Continue**.
+  4. **File System**: **No host filesystem access** (Recommended), **Continue**. The project folder
+     is still mounted; this means no *other* host folders (no `~/.ssh`, no home directory).
+  5. **Networking**: **Developer Preset** (Recommended: `registry.npmjs.org`, `pypi.python.org`);
+     add `pypi.org` and `files.pythonhosted.org` to match the project's file (the unit-test task
+     needs no network, so the preset alone is fine too). *Agent mode* (approve each request) is
+     greyed out in 0.4. **Start Workspace**.
+
+  Kaiden creates the sandbox and opens the workspace. Tab **Agent's Terminal** (Claude Code),
+  task:
+  *"Run the unit tests with python3 -m unittest, find the bug in pricing.py, fix it, run the
+  tests again and summarize the fix in two sentences."*
+
+  With *Merge*, Kaiden writes your step 5 choice back into `.kaiden/workspace.json` (the
+  `network` part); the `environment` part, with the company API URL, is kept.
 * **Configured by:** the policy travels with the project, in git
   ([`.kaiden/workspace.json`](../../stack/agent-sandboxes/sample-project/.kaiden/workspace.json)):
   ```json
@@ -292,7 +363,8 @@ credentials) isn't. Network access follows the project's policy. The model key s
   the project is bind-mounted, not copied (`git diff` in your IDE).
 
 **A3. Try to leave the sandbox.**
-* **Do:** tab **Shell Terminal** (a plain shell in the same sandbox):
+* **Do:** tab **Shell Terminal** (a plain shell in the same sandbox; side by side with the Agent's
+  Terminal, see [Kaiden's two terminals](#kaidens-two-terminals)):
   `curl -sI https://example.com`, `ls ~/.ssh`, `ls /Users`.
 * **You see:** example.com refused by the sandbox proxy, no `~/.ssh` and no host home directory
   inside the sandbox. `curl -sI https://pypi.org/simple/` works: allowed host, any binary.
